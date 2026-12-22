@@ -10,10 +10,10 @@ permissions:
 
 jobs:
   ios:
-    runs-on: xcode-27
+    runs-on: macos-26
     timeout-minutes: 25
     env:
-      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
+      DEVELOPER_DIR: /Applications/Xcode_26.5.app/Contents/Developer
     steps:
       - uses: actions/checkout@v4
         with:
@@ -29,14 +29,16 @@ jobs:
           xcodebuild build \
             -project Textream/Textream.xcodeproj -scheme TextreamiOS \
             -destination 'generic/platform=iOS' \
+            SWIFT_ACTIVE_COMPILATION_CONDITIONS='$(inherited) TEXTREAM_IOS26_SDK' \
             CODE_SIGNING_ALLOWED=NO
 
       - name: Run iOS simulator tests
         run: |
           xcodebuild test \
             -project Textream/Textream.xcodeproj -scheme TextreamiOS \
-            -destination 'platform=iOS Simulator,name=iPhone 17,OS=27.2' \
+            -destination 'platform=iOS Simulator,name=iPhone 17,OS=26.5' \
             -parallel-testing-enabled NO -resultBundlePath "$RUNNER_TEMP/TextreamiOS.xcresult" \
+            SWIFT_ACTIVE_COMPILATION_CONDITIONS='$(inherited) TEXTREAM_IOS26_SDK' \
             CODE_SIGNING_ALLOWED=NO
 
       - name: Upload test results
