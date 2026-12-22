@@ -1,0 +1,281 @@
+@preconcurrency import AVFoundation
+import CoreMedia
+import CoreVideo
+import Foundation
+import VideoToolbox
+import XCTest
+@testable import TextreamiOS
+
+final class AppleLog2DeviceProbeTests: XCTestCase {
+    func testFrontCameraMovieOutput() async throws {
+        try await probe(.front, named: "front")
+    }
+
+    func testRearCameraMovieOutput() async throws {
+        try await probe(.back, named: "rear")
+    }
+
+    private func probe(_ position: AVCaptureDevice.Position, named name: String) async throws {
+        try XCTSkipIf(Self.isSimulator, "The Apple Log 2 probe requires a physical iPhone.")
+        try XCTSkipUnless(
+            ProcessInfo.processInfo.environment["TEXTREAM_LOG2_PROBE"] == "1",
+            "Set TEXTREAM_LOG2_PROBE=1 to record a short diagnostic clip."
+        )
+        let granted = await AVCaptureDevice.requestAccess(for: .video)
+        try XCTSkipUnless(granted, "Allow Textream Personal to access the camera and rerun.")
+
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("textream-log2-\(name)-\(UUID()).mov")
+        defer { try? FileManager.default.removeItem(at: url) }
+
+        let source = try await AppleLog2MovieProbe().record(position: position, to: url)
+        let attachment = XCTAttachment(data: try Data(contentsOf: url), uniformTypeIdentifier: "com.apple.quicktime-movie")
+        attachment.name = "Textream Log 2 probe - \(name).mov"
+        attachment.lifetime = .keepAlways
+        add(attachment)
+
+        let asset = AVURLAsset(url: url)
+        let tracks = try await asset.loadTracks(withMediaType: .video)
+        let track = try XCTUnwrap(tracks.first)
+        let descriptions = try await track.load(.formatDescriptions)
+        let frameRate = try await track.load(.nominalFrameRate)
+        XCTAssertEqual(frameRate, Float(TripodRecording.framesPerSecond), accuracy: 0.05)
+        XCTAssertFalse(descriptions.isEmpty, "The movie has no video format descriptions.")
+
+        XCTAssertTrue(source.isTenBit, "The camera format could not be confirmed as 10-bit. \(source.report)")
+        var report = [source.report, "Movie nominal frame rate: \(frameRate)"]
+        for description in descriptions {
+            let size = CMVideoFormatDescriptionGetDimensions(description)
+            let codec = CMFormatDescriptionGetMediaSubType(description)
+            let logTag = CMFormatDescriptionGetExtension(
+                description, extensionKey: kCMFormatDescriptionExtension_LogTransferFunction
+            ) as? String
+            let atoms = CMFormatDescriptionGetExtension(
+                description, extensionKey: kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms
+            ) as? [String: Any]
+            let configuration = atoms?["hvcC"] as? Data
+            let bitDepth = configuration.flatMap(HEVCConfiguration.bitDepth)
+            report.append(
+                "Movie format: \(size.width)x\(size.height), codec \(codec), "
+                    + "log tag \(logTag ?? "absent"), HEVC bit depth \(String(describing: bitDepth))"
+            )
+
+            XCTAssertEqual(size.width, 3840)
+            XCTAssertEqual(size.height, 2160)
+            XCTAssertEqual(codec, kCMVideoCodecType_HEVC)
+            XCTAssertEqual(logTag, kCVImageBufferLogTransferFunction_AppleLog2 as String)
+            XCTAssertEqual(bitDepth, .init(luma: 10, chroma: 10),
+                           "If Core Media hides hvcC, verify the attached original with ffprobe.")
+        }
+        let evidence = XCTAttachment(string: report.joined(separator: "\n"))
+        evidence.name = "Apple Log 2 evidence - \(name)"
+        evidence.lifetime = .keepAlways
+        add(evidence)
+    }
+
+    private static var isSimulator: Bool {
+        #if targetEnvironment(simulator)
+        true
+        #else
+        false
+        #endif
+    }
+}
+
+private nonisolated final class AppleLog2MovieProbe: NSObject, AVCaptureFileOutputRecordingDelegate, @unchecked Sendable {
+    private let queue = DispatchQueue(label: "net.textream.personal.log2-probe")
+    private let session = AVCaptureSession()
+    private let output = AVCaptureMovieFileOutput()
+
+    // Accessed only on the probe queue.
+    private var completion: CheckedContinuation<Source, Error>?
+    private var source: Source?
+
+    struct Source: Sendable {
+        let isTenBit: Bool
+        var report: String
+    }
+
+    func record(position: AVCaptureDevice.Position, to url: URL) async throws -> Source {
+        try await withCheckedThrowingContinuation { continuation in
+            queue.async { [self] in
+                completion = continuation
+                do {
+                    source = try configure(position: position)
+                    queue.asyncAfter(deadline: .now() + .milliseconds(400)) { [self] in
+                        guard let device = (session.inputs.first as? AVCaptureDeviceInput)?.device,
+                              isReadyToRecord(device) else {
+                            finish(.failure(ProbeFailure("The camera did not settle at Apple Log 2, 25 fps and 1/50 s.")))
+                            return
+                        }
+                        output.startRecording(to: url, recordingDelegate: self)
+                        queue.asyncAfter(deadline: .now() + .seconds(10)) { [self] in
+                            finish(.failure(ProbeFailure("Timed out waiting for the movie to finish.")))
+                        }
+                    }
+                } catch {
+                    finish(.failure(error))
+                }
+            }
+        }
+    }
+
+    private func configure(position: AVCaptureDevice.Position) throws -> Source {
+        let devices = AVCaptureDevice.DiscoverySession(
+            deviceTypes: CaptureController.preferredCameraDeviceTypes, mediaType: .video, position: position
+        ).devices
+        guard let device = devices.first else { throw ProbeFailure("Camera is unavailable.") }
+        let tenBitFormat = TripodRecording.format(for: .appleLog2, on: device, matching: Self.isTenBit)
+        guard let format = tenBitFormat ?? TripodRecording.format(for: .appleLog2, on: device) else {
+            throw ProbeFailure("\(device.localizedName) has no matching Apple Log 2 movie format at 4K/25/1⁄50.")
+        }
+        let input = try AVCaptureDeviceInput(device: device)
+        try configureSession(device: device, input: input, format: format)
+        session.startRunning()
+        guard session.isRunning else { throw ProbeFailure("The camera session could not start.") }
+
+        guard let connection = output.connection(with: .video),
+              output.availableVideoCodecTypes.contains(.hevc) else {
+            throw ProbeFailure("Movie file output does not offer HEVC on this format.")
+        }
+        let keys = output.supportedOutputSettingsKeys(for: connection)
+        guard keys.contains(AVVideoCodecKey) else {
+            throw ProbeFailure("Movie file output does not allow choosing HEVC on this format.")
+        }
+        if connection.isVideoRotationAngleSupported(0) { connection.videoRotationAngle = 0 }
+        if connection.isVideoStabilizationSupported { connection.preferredVideoStabilizationMode = .off }
+        var settings: [String: Any] = [AVVideoCodecKey: AVVideoCodecType.hevc]
+        let canRequestProfile = keys.contains(AVVideoCompressionPropertiesKey)
+        if canRequestProfile {
+            settings[AVVideoCompressionPropertiesKey] = [
+                AVVideoProfileLevelKey: kVTProfileLevel_HEVC_Main10_AutoLevel,
+            ]
+        }
+        output.setOutputSettings(settings, for: connection)
+
+        // The active hardware format is evidence about the camera input.
+        // The compressed file is checked separately after the recording finishes.
+        let subtype = CMFormatDescriptionGetMediaSubType(device.activeFormat.formatDescription)
+        let sourceFourCC = String(bytes: [
+            UInt8(truncatingIfNeeded: subtype >> 24), UInt8(truncatingIfNeeded: subtype >> 16),
+            UInt8(truncatingIfNeeded: subtype >> 8), UInt8(truncatingIfNeeded: subtype),
+        ], encoding: .ascii) ?? String(subtype)
+        return Source(
+            isTenBit: Self.isTenBit(device.activeFormat),
+            report: "\(device.localizedName), active colour space Apple Log 2, camera format \(sourceFourCC), "
+                + (canRequestProfile ? "Main 10 requested" : "encoder profile automatic")
+        )
+    }
+
+    private static func isTenBit(_ format: AVCaptureDevice.Format) -> Bool {
+        let description = format.formatDescription
+        let bits = CMFormatDescriptionGetExtension(
+            description, extensionKey: kCMFormatDescriptionExtension_BitsPerComponent
+        ) as? Int
+        if let bits { return bits == 10 }
+
+        switch CMFormatDescriptionGetMediaSubType(description) {
+        case kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
+             kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange,
+             kCVPixelFormatType_444YpCbCr10BiPlanarVideoRange,
+             kCVPixelFormatType_420YpCbCr10BiPlanarFullRange,
+             kCVPixelFormatType_422YpCbCr10BiPlanarFullRange,
+             kCVPixelFormatType_444YpCbCr10BiPlanarFullRange,
+             kCVPixelFormatType_Lossless_420YpCbCr10PackedBiPlanarVideoRange,
+             kCVPixelFormatType_Lossless_422YpCbCr10PackedBiPlanarVideoRange,
+             kCVPixelFormatType_Lossless_420YpCbCr10PackedBiPlanarFullRange,
+             kCVPixelFormatType_Lossy_420YpCbCr10PackedBiPlanarVideoRange,
+             kCVPixelFormatType_Lossy_422YpCbCr10PackedBiPlanarVideoRange:
+            return true
+        default:
+            return false
+        }
+    }
+
+    private func configureSession(
+        device: AVCaptureDevice, input: AVCaptureDeviceInput, format: AVCaptureDevice.Format
+    ) throws {
+        session.beginConfiguration()
+        defer { session.commitConfiguration() }
+        session.automaticallyConfiguresCaptureDeviceForWideColor = false
+        guard session.canAddInput(input) else { throw ProbeFailure("Could not add the camera input.") }
+        session.addInput(input)
+        try configureDevice(device, format: format)
+        guard session.canAddOutput(output) else {
+            throw ProbeFailure("Movie output cannot use the selected Apple Log 2 format.")
+        }
+        session.addOutput(output)
+    }
+
+    private func configureDevice(_ device: AVCaptureDevice, format: AVCaptureDevice.Format) throws {
+        try device.lockForConfiguration()
+        defer { device.unlockForConfiguration() }
+        device.activeFormat = format
+        device.activeColorSpace = .appleLog2
+        if device.isAutoVideoFrameRateEnabled { device.isAutoVideoFrameRateEnabled = false }
+        device.activeVideoMinFrameDuration = TripodRecording.frameDuration
+        device.activeVideoMaxFrameDuration = TripodRecording.frameDuration
+        guard device.isExposureModeSupported(.custom) else {
+            throw ProbeFailure("This camera does not support a custom shutter in Apple Log 2.")
+        }
+        device.setExposureModeCustom(
+            duration: TripodRecording.shutter,
+            iso: TripodRecording.clampISO(TripodRecording.defaultISO, to: format.minISO...format.maxISO),
+            completionHandler: nil
+        )
+    }
+
+    private func isReadyToRecord(_ device: AVCaptureDevice) -> Bool {
+        device.activeColorSpace == .appleLog2
+            && device.activeVideoMinFrameDuration == TripodRecording.frameDuration
+            && device.activeVideoMaxFrameDuration == TripodRecording.frameDuration
+            && device.exposureMode == .custom
+            && abs(device.exposureDuration.seconds - TripodRecording.shutter.seconds) < 0.0001
+    }
+
+    func fileOutput(
+        _ output: AVCaptureFileOutput,
+        didStartRecordingTo fileURL: URL,
+        from connections: [AVCaptureConnection]
+    ) {
+        queue.asyncAfter(deadline: .now() + .seconds(2)) { [self] in
+            if self.output.isRecording { self.output.stopRecording() }
+        }
+    }
+
+    func fileOutput(
+        _ output: AVCaptureFileOutput,
+        didFinishRecordingTo outputFileURL: URL,
+        from connections: [AVCaptureConnection],
+        error: Error?
+    ) {
+        queue.async { [self] in
+            if let error,
+               (error as NSError).userInfo[AVErrorRecordingSuccessfullyFinishedKey] as? Bool != true {
+                finish(.failure(error))
+            } else if var source, let device = (session.inputs.first as? AVCaptureDeviceInput)?.device,
+                      isReadyToRecord(device) {
+                source.report += ", shutter \(device.exposureDuration.seconds) s"
+                finish(.success(source))
+            } else {
+                finish(.failure(ProbeFailure("The camera did not keep Apple Log 2, 25 fps and the 1/50 s shutter.")))
+            }
+        }
+    }
+
+    private func finish(_ result: Result<Source, Error>) {
+        guard let completion else { return }
+        self.completion = nil
+        if output.isRecording { output.stopRecording() }
+        if session.isRunning { session.stopRunning() }
+        completion.resume(with: result)
+    }
+
+    private struct ProbeFailure: LocalizedError {
+        let detail: String
+
+        init(_ detail: String) { self.detail = detail }
+
+        var errorDescription: String? { detail }
+    }
+}

@@ -4,10 +4,14 @@ extension TripodRecording {
     static let frameDuration = CMTime(value: 1, timescale: framesPerSecond)
     static let shutter = CMTime(value: 1, timescale: shutterDenominator)
 
-    static func format(for colorSpace: AVCaptureColorSpace, on device: AVCaptureDevice) -> AVCaptureDevice.Format? {
-        device.formats.lazy.filter { format in
+    static func format(
+        for colorSpace: AVCaptureColorSpace,
+        on device: AVCaptureDevice,
+        matching isEligible: (AVCaptureDevice.Format) -> Bool = { _ in true }
+    ) -> AVCaptureDevice.Format? {
+        device.formats.filter { format in
             let dimensions = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
-            return format.supportedColorSpaces.contains(colorSpace)
+            return isEligible(format) && format.supportedColorSpaces.contains(colorSpace)
                 && !format.unsupportedCaptureOutputClasses.contains { $0 == AVCaptureMovieFileOutput.self }
                 && supportsTiming(
                     width: dimensions.width,
