@@ -6,7 +6,7 @@ import VideoToolbox
 import XCTest
 @testable import TextreamiOS
 
-final class AppleLog2DeviceProbeTests: XCTestCase {
+nonisolated final class AppleLog2DeviceProbeTests: XCTestCase {
     func testFrontCameraMovieOutput() async throws {
         try await probe(.front, named: "front")
     }
