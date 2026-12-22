@@ -587,7 +587,11 @@ struct PromptSessionView: View {
             .accessibilityHint(capture.appleLog2UnavailableReason ?? "")
 
             if let range = capture.isoRange, range.lowerBound < range.upperBound {
-                Slider(value: Binding(get: { capture.iso }, set: capture.setISO), in: range) {
+                let iso = Binding(
+                    get: { capture.iso },
+                    set: { capture.setISO($0) }
+                )
+                Slider(value: iso, in: range) {
                     Text("ISO")
                 }
                 .accessibilityValue(Text("\(capture.iso, specifier: "%.0f")"))
