@@ -1,0 +1,27 @@
+@preconcurrency import AVFoundation
+
+extension TripodRecording {
+    static let frameDuration = CMTime(value: 1, timescale: framesPerSecond)
+    static let shutter = CMTime(value: 1, timescale: shutterDenominator)
+
+    static func format(for colorSpace: AVCaptureColorSpace, on device: AVCaptureDevice) -> AVCaptureDevice.Format? {
+        device.formats.lazy.filter { format in
+            let dimensions = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
+            return format.supportedColorSpaces.contains(colorSpace)
+                && !format.unsupportedCaptureOutputClasses.contains { $0 == AVCaptureMovieFileOutput.self }
+                && supportsTiming(
+                    width: dimensions.width,
+                    height: dimensions.height,
+                    frameRateRanges: format.videoSupportedFrameRateRanges.map { $0.minFrameRate...$0.maxFrameRate },
+                    minExposureSeconds: format.minExposureDuration.seconds,
+                    maxExposureSeconds: format.maxExposureDuration.seconds
+                )
+        }.min { first, second in
+            // Prefer an autofocus format without automatic subject framing.
+            let firstHasFocus = first.autoFocusSystem != .none
+            let secondHasFocus = second.autoFocusSystem != .none
+            if firstHasFocus != secondHasFocus { return firstHasFocus }
+            return !first.isCenterStageSupported && second.isCenterStageSupported
+        }
+    }
+}

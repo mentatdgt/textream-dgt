@@ -1,0 +1,48 @@
+name: Personal iOS build and tests
+
+on:
+  push:
+    branches: [personal/iphone-recording]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ios:
+    runs-on: xcode-27
+    timeout-minutes: 25
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Show Xcode and simulator runtimes
+        run: |
+          xcodebuild -version
+          xcrun simctl list devices available
+
+      - name: Build for physical iPhone without signing
+        run: |
+          xcodebuild build \
+            -project Textream/Textream.xcodeproj -scheme TextreamiOS \
+            -destination 'generic/platform=iOS' \
+            CODE_SIGNING_ALLOWED=NO
+
+      - name: Run iOS simulator tests
+        run: |
+          xcodebuild test \
+            -project Textream/Textream.xcodeproj -scheme TextreamiOS \
+            -destination 'platform=iOS Simulator,name=iPhone 17,OS=27.2' \
+            -parallel-testing-enabled NO -resultBundlePath "$RUNNER_TEMP/TextreamiOS.xcresult" \
+            CODE_SIGNING_ALLOWED=NO
+
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: TextreamiOS-xcresult
+          path: ${{ runner.temp }}/TextreamiOS.xcresult
+          if-no-files-found: ignore

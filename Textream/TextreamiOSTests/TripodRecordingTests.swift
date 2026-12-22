@@ -1,0 +1,55 @@
+import Foundation
+import Testing
+@testable import TextreamiOS
+
+@Suite("Tripod recording")
+struct TripodRecordingTests {
+    @Test
+    func requiresExactResolutionAndSupportedFrameAndExposureDurations() {
+        #expect(TripodRecording.supportsTiming(
+            width: 3840, height: 2160, frameRateRanges: [24...60],
+            minExposureSeconds: 1.0 / 1000, maxExposureSeconds: 1.0 / 25
+        ))
+        #expect(!TripodRecording.supportsTiming(
+            width: 1920, height: 1080, frameRateRanges: [24...60],
+            minExposureSeconds: 1.0 / 1000, maxExposureSeconds: 1.0 / 25
+        ))
+        #expect(!TripodRecording.supportsTiming(
+            width: 3840, height: 2160, frameRateRanges: [30...30, 60...60],
+            minExposureSeconds: 1.0 / 1000, maxExposureSeconds: 1.0 / 25
+        ))
+        #expect(!TripodRecording.supportsTiming(
+            width: 3840, height: 2160, frameRateRanges: [24...60],
+            minExposureSeconds: 1.0 / 500, maxExposureSeconds: 1.0 / 60
+        ))
+    }
+
+    @Test
+    func snapsCaptureToEitherLandscapeOrientation() {
+        #expect(TripodRecording.landscapeAngle(near: 358) == 0)
+        #expect(TripodRecording.landscapeAngle(near: 183) == 180)
+        #expect(TripodRecording.landscapeAngle(near: -180) == 180)
+        #expect(TripodRecording.landscapeAngle(near: 90) == nil)
+        #expect(TripodRecording.landscapeAngle(near: 270) == nil)
+    }
+
+    @Test
+    func persistsUserISOAndClampsToTheCurrentFormat() throws {
+        let suite = "TripodRecordingTests.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        #expect(TripodRecording.preferredISO(from: defaults) == 100)
+        TripodRecording.saveISO(640, to: defaults)
+        #expect(TripodRecording.preferredISO(from: defaults) == 640)
+        #expect(TripodRecording.clampISO(640, to: 40...400) == 400)
+        #expect(TripodRecording.clampISO(10, to: 40...400) == 40)
+        #expect(TripodRecording.clampISO(.nan, to: 40...400) == 100)
+        #expect(TripodRecording.preferredISO(from: defaults) == 640)
+    }
+
+    @Test
+    func distinguishesMissingLogFormatFromUnverifiedExport() {
+        #expect(TripodRecording.logUnavailableReason(hasCompatibleFormat: false).contains("no Apple Log 2"))
+        #expect(TripodRecording.logUnavailableReason(hasCompatibleFormat: true).contains("10-bit"))
+    }
+}

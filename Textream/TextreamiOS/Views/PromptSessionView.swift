@@ -335,6 +335,7 @@ struct PromptSessionView: View {
     private var stageBackground: some View {
         if controller.showsCamera, controller.captureController.isCameraAvailable {
             CameraPreview(controller: controller.captureController)
+                .id(controller.captureController.activeVideoDevice?.uniqueID)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .ignoresSafeArea()
                 .accessibilityIdentifier("cameraPreview")
@@ -507,6 +508,12 @@ struct PromptSessionView: View {
                     .font(.subheadline.weight(.semibold))
                 }
 
+                if controller.captureController.isCameraAvailable {
+                    tripodSettings
+                }
+                if controller.captureController.isAudioAvailable {
+                    microphoneStatus
+                }
                 sessionFeedback(isLandscape: isLandscape)
 
                 // Keep the recording row after every state-dependent view.
@@ -560,6 +567,58 @@ struct PromptSessionView: View {
                 .frame(maxWidth: .infinity)
         }
         .frame(maxWidth: .infinity)
+    }
+
+    private var tripodSettings: some View {
+        let capture = controller.captureController
+
+        return HStack(spacing: 12) {
+            Menu {
+                Label("Standard SDR", systemImage: "checkmark")
+                Button("Apple Log 2") {}
+                    .disabled(true)
+                if let explanation = capture.appleLog2UnavailableReason {
+                    Text(explanation)
+                }
+            } label: {
+                Label("Standard SDR", systemImage: "chevron.up.chevron.down")
+            }
+            .accessibilityLabel("Recording mode, Standard SDR")
+            .accessibilityHint(capture.appleLog2UnavailableReason ?? "")
+
+            if let range = capture.isoRange, range.lowerBound < range.upperBound {
+                Slider(value: Binding(get: { capture.iso }, set: capture.setISO), in: range) {
+                    Text("ISO")
+                }
+                .accessibilityValue(Text("\(capture.iso, specifier: "%.0f")"))
+                Text("ISO \(capture.iso, specifier: "%.0f")")
+                    .monospacedDigit()
+                    .accessibilityHidden(true)
+            }
+        }
+        .font(.caption.weight(.semibold))
+        .buttonStyle(.glass)
+        .tint(.white)
+        .frame(maxWidth: 420)
+        .disabled(capture.recordingState != .idle || capture.isSwitchingCamera)
+    }
+
+    private var microphoneStatus: some View {
+        let capture = controller.captureController
+
+        return HStack(spacing: 6) {
+            if let name = capture.activeMicrophoneName {
+                Label(name, systemImage: "mic.fill")
+            }
+            if let warning = capture.microphoneWarning {
+                Label(warning, systemImage: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.yellow)
+            }
+        }
+        .font(.caption)
+        .multilineTextAlignment(.center)
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("recordingMicrophone")
     }
 
     private var recordingControls: some View {

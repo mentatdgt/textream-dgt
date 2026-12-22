@@ -52,6 +52,7 @@ enum CaptureIssue: LocalizedError {
     case microphoneUnavailable
     case configurationFailed(String)
     case recordingUnavailable
+    case recordingSetupFailed(String)
     case photosPermissionDenied
     case saveFailed(String)
 
@@ -69,6 +70,8 @@ enum CaptureIssue: LocalizedError {
             "Camera setup failed: \(detail)"
         case .recordingUnavailable:
             "Video recording is not available."
+        case .recordingSetupFailed(let detail):
+            detail
         case .photosPermissionDenied:
             "Photos access is required to save this video."
         case .saveFailed(let detail):
@@ -104,6 +107,13 @@ final class CaptureController: NSObject, AVCaptureAudioDataOutputSampleBufferDel
     private(set) var lastSavedRecording: SavedRecording?
     private(set) var isSwitchingCamera = false
     private(set) var isAudioAnalysisEnabled = false
+    private(set) var tripodConfigurationIssue: String?
+    private(set) var appleLog2UnavailableReason: String?
+    private(set) var isoRange: ClosedRange<Float>?
+    private(set) var iso = TripodRecording.defaultISO
+    private(set) var microphoneWarning: String?
+
+    @ObservationIgnored nonisolated private let usesTripodRecording: Bool
 
     @ObservationIgnored let savedRecordingsStore = SavedRecordingsStore()
 
@@ -134,7 +144,7 @@ final class CaptureController: NSObject, AVCaptureAudioDataOutputSampleBufferDel
     @ObservationIgnored nonisolated(unsafe) private let audioDataOutput = AVCaptureAudioDataOutput()
     @ObservationIgnored nonisolated(unsafe) private var videoInput: AVCaptureDeviceInput?
     @ObservationIgnored nonisolated(unsafe) private var audioInput: AVCaptureDeviceInput?
-    @ObservationIgnored nonisolated(unsafe) private var captureRotationAngle: CGFloat = 90
+    @ObservationIgnored nonisolated(unsafe) private var captureRotationAngle: CGFloat?
     @ObservationIgnored nonisolated(unsafe) private weak var speechFollower: SpeechFollower?
     @ObservationIgnored nonisolated private let audioLevelCoalescer = AudioLevelCoalescer()
     @ObservationIgnored private var elapsedTimer: Timer?
@@ -142,6 +152,7 @@ final class CaptureController: NSObject, AVCaptureAudioDataOutputSampleBufferDel
     @ObservationIgnored private var notificationTokens: [NSObjectProtocol] = []
     /// Name of the microphone currently feeding the session, for the UI.
     private(set) var activeMicrophoneName: String?
+    @ObservationIgnored private var missingMicrophoneUID: String?
     @ObservationIgnored private var configurationGeneration = 0
     @ObservationIgnored private var stopRequested = false
     @ObservationIgnored private var recordingAttemptURL: URL?
@@ -149,7 +160,8 @@ final class CaptureController: NSObject, AVCaptureAudioDataOutputSampleBufferDel
     @ObservationIgnored private let idleTimerCoordinator = PromptSessionIdleTimerCoordinator.shared
     @ObservationIgnored private let recordingIdleTimerOwner = UUID()
 
-    override init() {
+    init(usesTripodRecording: Bool) {
+        self.usesTripodRecording = usesTripodRecording
         super.init()
         failedRecordingURL = Self.recoverablePendingRecordingURL()
         installSessionObservers()
@@ -277,11 +289,16 @@ final class CaptureController: NSObject, AVCaptureAudioDataOutputSampleBufferDel
             if self.session.canAddInput(newInput) {
                 self.session.addInput(newInput)
                 self.videoInput = newInput
-                self.applyMovieConnectionSettings()
+                self.captureRotationAngle = nil
+                let issue = self.configureTripodCamera(device)
                 self.session.commitConfiguration()
+                self.applyMovieConnectionSettings()
+                let movieIssue = issue ?? self.tripodMovieOutputIssue
                 Task { @MainActor [weak self] in
+                    self?.errorMessage = nil
                     self?.cameraPosition = target
                     self?.activeVideoDevice = device
+                    self?.updateTripodControls(device: device, issue: movieIssue)
                     self?.isSwitchingCamera = false
                 }
             } else {
@@ -298,8 +315,33 @@ final class CaptureController: NSObject, AVCaptureAudioDataOutputSampleBufferDel
         sessionQueue.async { [weak self] in
             guard let self else { return }
             self.captureRotationAngle = angle
-            if Self.shouldApplyCaptureRotationImmediately(isRecording: self.movieOutput.isRecording) {
+            if !self.usesTripodRecording,
+               Self.shouldApplyCaptureRotationImmediately(isRecording: self.movieOutput.isRecording) {
                 self.applyMovieConnectionSettings()
+            }
+        }
+    }
+
+    func setISO(_ requestedISO: Float) {
+        guard recordingState == .idle, !isSwitchingCamera, let isoRange else { return }
+        let value = TripodRecording.clampISO(requestedISO, to: isoRange)
+        iso = value
+        TripodRecording.saveISO(value)
+        sessionQueue.async { [weak self] in
+            guard let self, let device = self.videoInput?.device else { return }
+            do {
+                try device.lockForConfiguration()
+                defer { device.unlockForConfiguration() }
+                let format = device.activeFormat
+                guard device.isExposureModeSupported(.custom),
+                      value >= format.minISO, value <= format.maxISO,
+                      format.minExposureDuration <= TripodRecording.shutter,
+                      format.maxExposureDuration >= TripodRecording.shutter else {
+                    throw CaptureIssue.recordingSetupFailed("The camera no longer supports the selected exposure.")
+                }
+                device.setExposureModeCustom(duration: TripodRecording.shutter, iso: value, completionHandler: nil)
+            } catch {
+                Task { @MainActor [weak self] in self?.errorMessage = error.localizedDescription }
             }
         }
     }
@@ -308,7 +350,9 @@ final class CaptureController: NSObject, AVCaptureAudioDataOutputSampleBufferDel
         guard isCameraAvailable,
               isAudioAvailable,
               isSessionRunning,
+              !isInterrupted,
               !isSwitchingCamera,
+              tripodConfigurationIssue == nil,
               isPhotosAccessReady,
               recordingState == .idle,
               failedRecordingURL == nil else {
@@ -328,6 +372,11 @@ final class CaptureController: NSObject, AVCaptureAudioDataOutputSampleBufferDel
         recordingAttemptURL = url
         recordingState = .starting
 
+        if usesTripodRecording {
+            guard await settleTripodWhiteBalance(for: url) else { return false }
+        }
+
+        let expectedISO = iso
         sessionQueue.async { [weak self, url] in
             guard let self,
                   self.session.isRunning,
@@ -340,8 +389,15 @@ final class CaptureController: NSObject, AVCaptureAudioDataOutputSampleBufferDel
                 }
                 return
             }
-            self.applyMovieConnectionSettings()
-            self.movieOutput.startRecording(to: url, recordingDelegate: self)
+            do {
+                try self.configureTripodMovie(expectedISO: expectedISO)
+                self.applyMovieConnectionSettings()
+                self.movieOutput.startRecording(to: url, recordingDelegate: self)
+            } catch {
+                Task { @MainActor [weak self] in
+                    self?.failRecordingStart(for: url, message: error.localizedDescription)
+                }
+            }
         }
 
         let deadline = Date().addingTimeInterval(5)
@@ -460,6 +516,12 @@ final class CaptureController: NSObject, AVCaptureAudioDataOutputSampleBufferDel
                 return
             }
             self.recordingAttemptURL = nil
+            self.restoreTripodWhiteBalance()
+            if self.usesTripodRecording, self.session.isRunning, self.isAudioAvailable {
+                MicrophoneSelection.apply(MicrophoneSelection.load())
+                MicrophoneSelection.prefer48KHz()
+                self.updateActiveMicrophone()
+            }
             self.stopElapsedTimer()
             self.stopRequested = false
             if !recordingSucceeded, let errorDescription {
@@ -475,9 +537,10 @@ final class CaptureController: NSObject, AVCaptureAudioDataOutputSampleBufferDel
         }
     }
 
-    private func failRecordingStart(for url: URL, message: String) {
+    private func failRecordingStart(for url: URL, message: String?) {
         guard recordingAttemptURL?.standardizedFileURL == url.standardizedFileURL else { return }
         recordingAttemptURL = nil
+        restoreTripodWhiteBalance()
         stopRequested = false
         recordingState = .idle
         errorMessage = message
@@ -523,14 +586,14 @@ final class CaptureController: NSObject, AVCaptureAudioDataOutputSampleBufferDel
         }
 
         let requestedPosition = cameraPosition
-        let result: Result<(AVCaptureDevice?, Bool), Error> = await withCheckedContinuation { continuation in
+        let result: Result<(AVCaptureDevice?, Bool, String?), Error> = await withCheckedContinuation { continuation in
             sessionQueue.async { [weak self] in
                 guard let self else {
                     continuation.resume(returning: .failure(CaptureIssue.configurationFailed("Session ended.")))
                     return
                 }
                 do {
-                    let device = try self.configureSession(
+                    let (device, issue) = try self.configureSession(
                         cameraEnabled: cameraEnabled,
                         audioEnabled: audioEnabled,
                         audioAnalysisEnabled: audioAnalysisEnabled,
@@ -543,10 +606,14 @@ final class CaptureController: NSObject, AVCaptureAudioDataOutputSampleBufferDel
                         // The capture session has now configured the audio
                         // session; route the input to the chosen microphone.
                         MicrophoneSelection.apply(MicrophoneSelection.load())
+                        if self.usesTripodRecording { MicrophoneSelection.prefer48KHz() }
                     }
                     let hasMovieAudio = !cameraEnabled || self.movieOutput.connection(with: .audio) != nil
                     continuation.resume(
-                        returning: .success((device, audioEnabled && self.audioInput != nil && hasMovieAudio))
+                        returning: .success((
+                            device, audioEnabled && self.audioInput != nil && hasMovieAudio,
+                            issue ?? self.tripodMovieOutputIssue
+                        ))
                     )
                 } catch {
                     continuation.resume(returning: .failure(error))
@@ -559,12 +626,19 @@ final class CaptureController: NSObject, AVCaptureAudioDataOutputSampleBufferDel
         }
 
         switch result {
-        case .success(let (device, audioConfigured)):
+        case .success(let (device, audioConfigured, issue)):
             activeVideoDevice = device
             isCameraAvailable = device != nil
             isAudioAvailable = audioConfigured
             isAudioAnalysisEnabled = audioConfigured && audioAnalysisEnabled
-            activeMicrophoneName = audioConfigured ? MicrophoneSelection.activeInputName : nil
+            if audioConfigured {
+                updateActiveMicrophone()
+            } else {
+                activeMicrophoneName = nil
+                microphoneWarning = nil
+                missingMicrophoneUID = nil
+            }
+            updateTripodControls(device: device, issue: issue)
             isSessionRunning = session.isRunning
             if let device { cameraPosition = device.position }
             return (cameraEnabled ? device != nil : true) && (audioEnabled ? audioConfigured : true)
@@ -591,6 +665,9 @@ final class CaptureController: NSObject, AVCaptureAudioDataOutputSampleBufferDel
         isAudioAvailable = false
         isAudioAnalysisEnabled = false
         isSessionRunning = false
+        activeMicrophoneName = nil
+        microphoneWarning = nil
+        missingMicrophoneUID = nil
         return true
     }
 
@@ -599,7 +676,7 @@ final class CaptureController: NSObject, AVCaptureAudioDataOutputSampleBufferDel
         audioEnabled: Bool,
         audioAnalysisEnabled: Bool,
         cameraPosition: AVCaptureDevice.Position
-    ) throws -> AVCaptureDevice? {
+    ) throws -> (AVCaptureDevice?, String?) {
         if session.isRunning { session.stopRunning() }
         session.beginConfiguration()
         defer { session.commitConfiguration() }
@@ -610,8 +687,11 @@ final class CaptureController: NSObject, AVCaptureAudioDataOutputSampleBufferDel
         for output in session.outputs { session.removeOutput(output) }
         videoInput = nil
         audioInput = nil
+        captureRotationAngle = nil
+        session.automaticallyConfiguresCaptureDeviceForWideColor = !usesTripodRecording
 
         var configuredVideoDevice: AVCaptureDevice?
+        var tripodIssue: String?
         if cameraEnabled {
             let preferred = Self.cameraDevice(position: cameraPosition)
                 ?? Self.cameraDevice(position: cameraPosition == .front ? .back : .front)
@@ -623,6 +703,7 @@ final class CaptureController: NSObject, AVCaptureAudioDataOutputSampleBufferDel
             session.addInput(input)
             videoInput = input
             configuredVideoDevice = preferred
+            tripodIssue = configureTripodCamera(preferred)
         }
 
         if audioEnabled {
@@ -661,7 +742,157 @@ final class CaptureController: NSObject, AVCaptureAudioDataOutputSampleBufferDel
             session.configuresApplicationAudioSessionForBluetoothHighQualityRecording = true
         }
         applyMovieConnectionSettings()
-        return configuredVideoDevice
+        return (configuredVideoDevice, tripodIssue)
+    }
+
+    // These recording settings are applied only in Record sessions. Read
+    // sessions retain the upstream preview and audio analysis behavior.
+    nonisolated private func configureTripodCamera(_ device: AVCaptureDevice) -> String? {
+        guard usesTripodRecording else { return nil }
+        guard let format = TripodRecording.format(for: .sRGB, on: device) else {
+            return "This camera has no Standard SDR movie format at 4K, 25 fps and 1/50 s."
+        }
+        do {
+            try device.lockForConfiguration()
+            defer { device.unlockForConfiguration() }
+            device.activeFormat = format
+            device.activeColorSpace = .sRGB
+            device.automaticallyAdjustsVideoHDREnabled = false
+            if format.isVideoHDRSupported { device.isVideoHDREnabled = false }
+            if device.isAutoVideoFrameRateEnabled { device.isAutoVideoFrameRateEnabled = false }
+            device.activeVideoMinFrameDuration = TripodRecording.frameDuration
+            device.activeVideoMaxFrameDuration = TripodRecording.frameDuration
+            if device.isFocusModeSupported(.continuousAutoFocus) {
+                device.focusMode = .continuousAutoFocus
+            }
+            guard device.isExposureModeSupported(.custom),
+                  device.isWhiteBalanceModeSupported(.continuousAutoWhiteBalance),
+                  device.isWhiteBalanceModeSupported(.locked) else {
+                return "This camera cannot lock exposure and white balance for recording."
+            }
+            device.whiteBalanceMode = .continuousAutoWhiteBalance
+            let range = format.minISO...format.maxISO
+            device.setExposureModeCustom(
+                duration: TripodRecording.shutter,
+                iso: TripodRecording.clampISO(TripodRecording.preferredISO(), to: range),
+                completionHandler: nil
+            )
+            return nil
+        } catch {
+            return error.localizedDescription
+        }
+    }
+
+    nonisolated private var tripodMovieOutputIssue: String? {
+        guard usesTripodRecording, videoInput != nil else { return nil }
+        guard let connection = movieOutput.connection(with: .video),
+              movieOutput.availableVideoCodecTypes.contains(.hevc),
+              movieOutput.supportedOutputSettingsKeys(for: connection).contains(AVVideoCodecKey) else {
+            return "HEVC recording is unavailable with this camera configuration."
+        }
+        return nil
+    }
+
+    private func updateTripodControls(device: AVCaptureDevice?, issue: String?) {
+        guard usesTripodRecording, let device else { return }
+        tripodConfigurationIssue = issue
+        let hasLog2 = TripodRecording.format(for: .appleLog2, on: device) != nil
+        appleLog2UnavailableReason = TripodRecording.logUnavailableReason(hasCompatibleFormat: hasLog2)
+        if issue == nil {
+            let format = device.activeFormat
+            let range = format.minISO...format.maxISO
+            isoRange = range
+            iso = TripodRecording.clampISO(TripodRecording.preferredISO(), to: range)
+        } else {
+            isoRange = nil
+            errorMessage = issue
+        }
+    }
+
+    private func settleTripodWhiteBalance(for url: URL) async -> Bool {
+        let deadline = ContinuousClock.now + .seconds(3)
+        // Require a short stable period before locking the gains. It also
+        // gives the ISP time to apply a just-changed ISO before the first frame.
+        var stableSince: ContinuousClock.Instant?
+        while recordingState == .starting, !Task.isCancelled, ContinuousClock.now < deadline {
+            let shouldLock = stableSince.map { ContinuousClock.now - $0 >= .milliseconds(200) } ?? false
+            let status: Result<Bool, Error> = await withCheckedContinuation { continuation in
+                sessionQueue.async { [weak self] in
+                    guard let self, self.session.isRunning, let device = self.videoInput?.device else {
+                        continuation.resume(returning: .failure(CaptureIssue.recordingUnavailable))
+                        return
+                    }
+                    do {
+                        let settled = !device.isAdjustingWhiteBalance
+                        if settled, shouldLock {
+                            try device.lockForConfiguration()
+                            defer { device.unlockForConfiguration() }
+                            device.whiteBalanceMode = .locked
+                        }
+                        continuation.resume(returning: .success(settled))
+                    } catch {
+                        continuation.resume(returning: .failure(error))
+                    }
+                }
+            }
+            guard recordingState == .starting, !Task.isCancelled else { break }
+            switch status {
+            case .success(true):
+                if shouldLock { return true }
+                if stableSince == nil { stableSince = .now }
+            case .success(false):
+                stableSince = nil
+            case .failure(let error):
+                failRecordingStart(for: url, message: error.localizedDescription)
+                return false
+            }
+            try? await Task.sleep(for: .milliseconds(50))
+        }
+        let message = recordingState == .starting && !Task.isCancelled
+            ? "White balance did not settle. Check the lighting and try again."
+            : nil
+        failRecordingStart(for: url, message: message)
+        return false
+    }
+
+    private func restoreTripodWhiteBalance() {
+        guard usesTripodRecording else { return }
+        sessionQueue.async { [weak self] in
+            guard let device = self?.videoInput?.device,
+                  device.isWhiteBalanceModeSupported(.continuousAutoWhiteBalance) else { return }
+            do {
+                try device.lockForConfiguration()
+                device.whiteBalanceMode = .continuousAutoWhiteBalance
+                device.unlockForConfiguration()
+            } catch {
+                Task { @MainActor [weak self] in self?.errorMessage = error.localizedDescription }
+            }
+        }
+    }
+
+    nonisolated private func configureTripodMovie(expectedISO: Float) throws {
+        guard usesTripodRecording else { return }
+        guard let connection = movieOutput.connection(with: .video), let device = videoInput?.device else {
+            throw CaptureIssue.recordingUnavailable
+        }
+        guard let captureRotationAngle, let angle = TripodRecording.landscapeAngle(near: captureRotationAngle),
+              connection.isVideoRotationAngleSupported(angle) else {
+            throw CaptureIssue.recordingSetupFailed("Turn your iPhone to landscape to record.")
+        }
+        if let issue = tripodMovieOutputIssue { throw CaptureIssue.recordingSetupFailed(issue) }
+        let dimensions = CMVideoFormatDescriptionGetDimensions(device.activeFormat.formatDescription)
+        guard device.activeColorSpace == .sRGB, dimensions.width == 3840, dimensions.height == 2160,
+              device.activeVideoMinFrameDuration == TripodRecording.frameDuration,
+              device.activeVideoMaxFrameDuration == TripodRecording.frameDuration,
+              device.exposureMode == .custom,
+              abs(device.iso - expectedISO) <= max(1, expectedISO * 0.05),
+              abs(device.exposureDuration.seconds - TripodRecording.shutter.seconds) < 0.0001,
+              !device.isVideoHDREnabled,
+              device.whiteBalanceMode == .locked else {
+            throw CaptureIssue.recordingSetupFailed("The camera could not maintain the Standard SDR recording settings.")
+        }
+        connection.videoRotationAngle = angle
+        movieOutput.setOutputSettings([AVVideoCodecKey: AVVideoCodecType.hevc], for: connection)
     }
 
     nonisolated static func shouldInstallAudioAnalysisOutput(
@@ -677,12 +908,19 @@ final class CaptureController: NSObject, AVCaptureAudioDataOutputSampleBufferDel
 
     nonisolated private func applyMovieConnectionSettings() {
         guard let connection = movieOutput.connection(with: .video) else { return }
-        if connection.isVideoRotationAngleSupported(captureRotationAngle) {
-            connection.videoRotationAngle = captureRotationAngle
+        if !usesTripodRecording {
+            let angle = captureRotationAngle ?? 90
+            if connection.isVideoRotationAngleSupported(angle) { connection.videoRotationAngle = angle }
         }
         if connection.isVideoMirroringSupported {
             connection.automaticallyAdjustsVideoMirroring = false
             connection.isVideoMirrored = false
+        }
+        if usesTripodRecording {
+            if connection.isVideoStabilizationSupported {
+                connection.preferredVideoStabilizationMode = .off
+            }
+            return
         }
         // A connection records without stabilization unless the app asks for it,
         // unlike the Camera app. Only the file is stabilized, not the preview.
@@ -897,6 +1135,29 @@ final class CaptureController: NSObject, AVCaptureAudioDataOutputSampleBufferDel
         recordingStartedAt = nil
     }
 
+    private func updateActiveMicrophone(disconnectedUID: String? = nil) {
+        let audioSession = AVAudioSession.sharedInstance()
+        let active = audioSession.currentRoute.inputs.first
+        let available = audioSession.availableInputs ?? []
+        if let uid = disconnectedUID, !available.contains(where: { $0.uid == uid }) {
+            missingMicrophoneUID = uid
+        }
+        if let uid = missingMicrophoneUID, available.contains(where: { $0.uid == uid }) {
+            missingMicrophoneUID = nil
+        }
+        activeMicrophoneName = active?.portName
+        if active == nil {
+            microphoneWarning = "No active microphone."
+        } else if missingMicrophoneUID != nil {
+            microphoneWarning = "External microphone disconnected."
+        } else if case .port(let uid) = MicrophoneSelection.load(),
+                  !available.contains(where: { $0.uid == uid }) {
+            microphoneWarning = "Selected microphone is unavailable."
+        } else {
+            microphoneWarning = nil
+        }
+    }
+
     private func installSessionObservers() {
         notificationTokens.append(
             NotificationCenter.default.addObserver(
@@ -906,14 +1167,21 @@ final class CaptureController: NSObject, AVCaptureAudioDataOutputSampleBufferDel
             ) { [weak self] notification in
                 let reason = (notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt)
                     .flatMap(AVAudioSession.RouteChangeReason.init(rawValue:))
-                // A new device arriving or the old one leaving is when the
-                // preferred input needs re-resolving. Ignore category changes
-                // and overrides so we do not fight the capture session.
-                guard reason == .newDeviceAvailable || reason == .oldDeviceUnavailable else { return }
+                let deviceChanged = reason == .newDeviceAvailable || reason == .oldDeviceUnavailable
+                let previousRoute = notification.userInfo?[AVAudioSessionRouteChangePreviousRouteKey]
+                    as? AVAudioSessionRouteDescription
+                let disconnectedUID = reason == .oldDeviceUnavailable
+                    ? previousRoute?.inputs.first(where: { $0.portType != .builtInMic })?.uid
+                    : nil
                 Task { @MainActor [weak self] in
-                    guard let self, self.session.isRunning, self.audioInput != nil else { return }
-                    MicrophoneSelection.apply(MicrophoneSelection.load())
-                    self.activeMicrophoneName = MicrophoneSelection.activeInputName
+                    guard let self, self.session.isRunning, self.isAudioAvailable else { return }
+                    // Leave an in-flight take on the system route if the
+                    // receiver drops. Show the actual replacement input.
+                    if deviceChanged, !self.usesTripodRecording || self.recordingState == .idle {
+                        MicrophoneSelection.apply(MicrophoneSelection.load())
+                        if self.usesTripodRecording { MicrophoneSelection.prefer48KHz() }
+                    }
+                    self.updateActiveMicrophone(disconnectedUID: disconnectedUID)
                 }
             }
         )

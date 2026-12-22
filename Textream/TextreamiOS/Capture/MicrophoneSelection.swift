@@ -7,7 +7,7 @@ import Foundation
 /// the audio that actually arrives comes from `AVAudioSession`'s current
 /// input route. Nothing selected that route, so AirPods, USB receivers such
 /// as a Hollyland Lark, and wired headsets were available but never used.
-enum MicrophoneSelection: Equatable {
+nonisolated enum MicrophoneSelection: Equatable {
     /// Prefer an external microphone when one is connected, else built-in.
     case automatic
     /// A specific input, by `AVAudioSessionPortDescription.uid`.
@@ -36,7 +36,11 @@ enum MicrophoneSelection: Equatable {
         if case .port(let uid) = selection, let match = inputs.first(where: { $0.uid == uid }) {
             return match
         }
-        return inputs.first { $0.portType != .builtInMic } ?? inputs.first { $0.portType == .builtInMic }
+        let external = inputs.filter { $0.portType != .builtInMic }
+        return external.first { isHollyland($0.portName) }
+            ?? external.first { $0.portType == .usbAudio }
+            ?? external.first
+            ?? inputs.first { $0.portType == .builtInMic }
     }
 
     /// Applies the selection to the shared audio session. Safe to call
@@ -49,8 +53,15 @@ enum MicrophoneSelection: Equatable {
         try? audioSession.setPreferredInput(chosen)
     }
 
-    /// Human-readable name of the input currently feeding the session.
-    static var activeInputName: String? {
-        AVAudioSession.sharedInstance().currentRoute.inputs.first?.portName
+    static func isHollyland(_ portName: String) -> Bool {
+        portName.localizedCaseInsensitiveContains("hollyland")
+            || portName.localizedCaseInsensitiveContains("lark")
+    }
+
+    static func prefer48KHz() {
+        let audioSession = AVAudioSession.sharedInstance()
+        if audioSession.preferredSampleRate != 48_000 {
+            try? audioSession.setPreferredSampleRate(48_000)
+        }
     }
 }

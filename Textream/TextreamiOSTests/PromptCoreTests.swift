@@ -90,6 +90,13 @@ func microphoneSelectionPrefersExternalInputsAndFallsBackCleanly() {
 }
 
     @Test
+    func recognizesHollylandAndLarkPortNames() {
+        #expect(MicrophoneSelection.isHollyland("HOLLYLAND USB Receiver"))
+        #expect(MicrophoneSelection.isHollyland("LARK M2"))
+        #expect(!MicrophoneSelection.isHollyland("iPhone Microphone"))
+    }
+
+    @Test
     func scriptEditorKeepsFocusAndSelectionAcrossEveryTypingBindingEcho() {
         let harness = EditorBindingHarness(text: "Start", isFocused: true)
         let coordinator = BracketHighlightingTextEditor.Coordinator(parent: harness.editor)

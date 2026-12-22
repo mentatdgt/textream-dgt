@@ -71,7 +71,7 @@ final class PromptSessionController {
         scrollSpeed = initialScrollSpeed
         scrollSpeedAtGestureStart = initialScrollSpeed
         speechFollower = SpeechFollower()
-        captureController = CaptureController()
+        captureController = CaptureController(usesTripodRecording: configuration.sessionMode == .record)
         captureController.connectSpeechFollower(speechFollower)
     }
 
@@ -108,10 +108,13 @@ final class PromptSessionController {
     var canRecord: Bool {
         isPrepared
             && captureController.recordingState == .idle
+            && captureController.isSessionRunning
+            && !captureController.isInterrupted
             && captureController.isCameraAvailable
             && captureController.isAudioAvailable
             && captureController.isPhotosAccessReady
             && !captureController.isSwitchingCamera
+            && captureController.tripodConfigurationIssue == nil
             && !captureController.canRetrySave
             && canStartPrompt
     }
