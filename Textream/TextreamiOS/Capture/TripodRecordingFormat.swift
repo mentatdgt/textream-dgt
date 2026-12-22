@@ -1,10 +1,10 @@
 @preconcurrency import AVFoundation
 
 extension TripodRecording {
-    static let frameDuration = CMTime(value: 1, timescale: framesPerSecond)
-    static let shutter = CMTime(value: 1, timescale: shutterDenominator)
+    nonisolated static let frameDuration = CMTime(value: 1, timescale: framesPerSecond)
+    nonisolated static let shutter = CMTime(value: 1, timescale: shutterDenominator)
 
-    static func format(
+    nonisolated static func format(
         for colorSpace: AVCaptureColorSpace,
         on device: AVCaptureDevice,
         matching isEligible: (AVCaptureDevice.Format) -> Bool = { _ in true }
