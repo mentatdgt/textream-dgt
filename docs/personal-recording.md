@@ -25,7 +25,7 @@ The fork targets solo tripod recording on iPhone 17 Pro Max. Open or create a sc
 
 ## Build and test
 
-The branch’s [workflow](../.github/workflows/ios-personal.yml) uses GitHub’s `macos-26` runner with Xcode 26.5. It builds for a generic iOS device without signing and runs the `TextreamiOS` tests on the iPhone 17 simulator. This workflow sets `TEXTREAM_IOS26_SDK` to compile without the iPhone Duo APIs introduced in iOS 27.1. The local Xcode 27.2 commands below use the full SDK. It uploads the test result bundle. The simulator has no physical camera or microphone coverage.
+The branch’s [workflow](../.github/workflows/ios-personal.yml) uses GitHub’s `macos-26-intel` runner with Xcode 26.5. It builds for a generic iOS device without signing and runs the `TextreamiOS` tests on the iPhone 17 simulator. This workflow sets `TEXTREAM_IOS26_SDK` to compile without the iPhone Duo APIs introduced in iOS 27.1. The local Xcode 27.2 commands below use the full SDK. It uploads the test result bundle. The simulator has no physical camera or microphone coverage.
 
 To run the checks on your Mac, from the repository root use the selected Xcode 27.2 installation and a corresponding installed simulator runtime.
 
