@@ -103,6 +103,17 @@ func log2ProbeTurnsNative4KRastersToLandscape() {
     #expect(AppleLog2Encoding.landscapeAngle(width: 1920, height: 1080, suggestedAngle: 0) == nil)
 }
 
+@Test
+func log2RecorderStartsWithNearbyOriginalCameraAndMicrophoneTimes() {
+    let video = CMTime(value: 1000, timescale: 1000)
+    let earlyAudio = CMTime(value: 47_040, timescale: 48_000)
+    let lateAudio = CMTime(value: 48_960, timescale: 48_000)
+    #expect(AppleLog2Recorder.sharedStart(video: video, audio: earlyAudio) == earlyAudio)
+    #expect(AppleLog2Recorder.sharedStart(video: video, audio: lateAudio) == video)
+    #expect(AppleLog2Recorder.sharedStart(video: video, audio: .zero) == nil)
+    #expect(AppleLog2Recorder.sharedStart(video: video, audio: .invalid) == nil)
+}
+
 private nonisolated enum AppleLog2ProbeFiles {
     static func makeDirectory() throws -> URL {
         let directory = FileManager.default.temporaryDirectory
