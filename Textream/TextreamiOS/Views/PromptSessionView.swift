@@ -128,7 +128,8 @@ struct PromptSessionView: View {
                         Spacer(minLength: 0)
 
                         bottomControls(
-                            isLandscape: controlsSize.width > controlsSize.height
+                            isLandscape: controlsSize.width > controlsSize.height,
+                            recordingIsLandscape: isLandscape
                         )
                             .padding(.horizontal, 18)
                             .padding(.bottom, 10)
@@ -451,7 +452,7 @@ struct PromptSessionView: View {
         }
     }
 
-    private func bottomControls(isLandscape: Bool) -> some View {
+    private func bottomControls(isLandscape: Bool, recordingIsLandscape: Bool) -> some View {
         VStack(spacing: isLandscape ? 8 : 12) {
             HStack(spacing: 10) {
                 if controller.configuration.audioAnalysisEnabled {
@@ -520,7 +521,7 @@ struct PromptSessionView: View {
                 // The bottom status has a fixed height, so clearing a saved
                 // banner or showing recovery controls cannot move the record
                 // button when capture changes state.
-                recordingControls
+                recordingControls(isLandscape: recordingIsLandscape)
             } else {
                 GlassEffectContainer(spacing: 18) {
                     HStack(spacing: 18) {
@@ -625,7 +626,7 @@ struct PromptSessionView: View {
         .accessibilityIdentifier("recordingMicrophone")
     }
 
-    private var recordingControls: some View {
+    private func recordingControls(isLandscape: Bool) -> some View {
         GeometryReader { controlsGeometry in
             let sideControlSize: CGFloat = 58
             let recordControlSize: CGFloat = 84
@@ -648,7 +649,7 @@ struct PromptSessionView: View {
                     recordingState: controller.captureController.recordingState,
                     canStartRecording: controller.canRecord,
                     reduceMotion: accessibilityReduceMotion,
-                    action: { Task { await controller.toggleRecording() } }
+                    action: { Task { await controller.toggleRecording(isLandscape: isLandscape) } }
                 )
 
                 Button {

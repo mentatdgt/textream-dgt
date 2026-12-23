@@ -201,14 +201,14 @@ final class PromptSessionController {
         isPromptRunning ? pausePrompt() : startPrompt()
     }
 
-    func toggleRecording() async {
+    func toggleRecording(isLandscape: Bool) async {
         guard configuration.sessionMode == .record else { return }
         if captureController.isRecording {
             captureController.stopRecording()
             pausePrompt()
         } else {
             guard canRecord else { return }
-            let started = await captureController.startRecording()
+            let started = await captureController.startRecording(isLandscape: isLandscape)
             if started { startPrompt() }
         }
     }
