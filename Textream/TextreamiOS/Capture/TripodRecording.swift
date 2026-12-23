@@ -1,9 +1,15 @@
 import Foundation
 
 nonisolated enum TripodRecording {
+    enum Mode: String, CaseIterable, Sendable {
+        case standard = "Standard SDR"
+        case appleLog2 = "Apple Log 2"
+    }
+
     static let framesPerSecond: Int32 = 25
     static let shutterDenominator: Int32 = 50
     static let isoKey = "ios.tripodISO"
+    static let modeKey = "ios.tripodRecordingMode"
     static let defaultISO: Float = 100
 
     static func supportsTiming(
@@ -47,10 +53,11 @@ nonisolated enum TripodRecording {
         defaults.set(iso, forKey: isoKey)
     }
 
-    static func logUnavailableReason(hasCompatibleFormat: Bool) -> String {
-        if hasCompatibleFormat {
-            return "This camera offers Apple Log 2, but 10-bit Log 2 export is unverified in Textream’s movie pipeline."
-        }
-        return "This camera has no Apple Log 2 movie format at 4K, 25 fps and 1/50 s."
+    static func preferredMode(from defaults: UserDefaults = .standard) -> Mode {
+        defaults.string(forKey: modeKey).flatMap(Mode.init(rawValue:)) ?? .standard
+    }
+
+    static func saveMode(_ mode: Mode, to defaults: UserDefaults = .standard) {
+        defaults.set(mode.rawValue, forKey: modeKey)
     }
 }

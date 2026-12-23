@@ -34,6 +34,10 @@ The lab uses `AVCaptureVideoDataOutput` to receive native-resolution 10-bit YCbC
 
 The first writer run on the iPhone 17 Pro Max wrote a rear-camera clip that passed the Log 2, 10-bit HEVC and landscape checks, with 21.57 fps reported. The front camera supplied native portrait-shaped 4K Log 2 frames, and the initial orientation check rejected them. The updated probe rotates those frames through the file's track transform and starts its 50-frame measurement after setting up the encoder. The timing check keeps the camera's original timestamps and reports capture drops and encoder backpressure if the clip misses 25 fps.
 
+Both updated hardware probes passed on iPhone 17 Pro Max with iOS 27.3. Each verified native 10-bit Log 2 frames, the fixed 1/50 s shutter, and a landscape 4K HEVC file with the Apple Log 2 tag, 10-bit luma and chroma, and 25 fps.
+
+To record in the Lab app, choose **TextreamiOS** and your iPhone in Xcode, then press **⌘R**. In **Record → Open Camera**, switch **Standard SDR** to **Apple Log 2**, wait for the preview, and record a short script with your microphone attached. In Photos, play the clip and confirm that the image is upright and the sound is in sync. Inspect the original for 4K, 25 fps, 10-bit HEVC, Apple Log 2, and the actual audio sample rate. Confirm speech-following during the take and that the mode is still selected after reopening the app. A saved Apple Log 2 file passes colour and bit-depth verification before entering the existing Photos save and retry flow. The two video-only probes have passed. Recording with the in-app Record button and the Hollyland receiver still needs a device test.
+
 ## Read the result
 
 - A missing matching format means the selected camera does not expose a 3840 × 2160 Apple Log 2 video-data format with 25 fps and 1/50 s in its declared ranges. The front and rear results are independent.

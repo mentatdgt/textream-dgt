@@ -4,6 +4,13 @@ extension TripodRecording {
     nonisolated static let frameDuration = CMTime(value: 1, timescale: framesPerSecond)
     nonisolated static let shutter = CMTime(value: 1, timescale: shutterDenominator)
 
+    nonisolated static func format(forMode mode: Mode, on device: AVCaptureDevice) -> AVCaptureDevice.Format? {
+        switch mode {
+        case .standard: format(for: .sRGB, on: device)
+        case .appleLog2: format(for: .appleLog2, on: device, outputClass: AVCaptureVideoDataOutput.self)
+        }
+    }
+
     nonisolated static func format(
         for colorSpace: AVCaptureColorSpace,
         on device: AVCaptureDevice,

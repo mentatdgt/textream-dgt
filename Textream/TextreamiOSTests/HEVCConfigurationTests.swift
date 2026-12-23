@@ -1,22 +1,7 @@
 import Foundation
 import Testing
 
-nonisolated enum HEVCConfiguration {
-    struct BitDepth: Equatable {
-        let luma: Int
-        let chroma: Int
-    }
-
-    static func bitDepth(_ data: Data) -> BitDepth? {
-        // ISO/IEC 14496-15 HEVCDecoderConfigurationRecord payload (hvcC).
-        // The low three bits at offsets 17 and 18 encode bitDepthMinus8.
-        guard data.count >= 23, data.first == 1 else { return nil }
-        return BitDepth(
-            luma: 8 + Int(data[data.startIndex + 17] & 7),
-            chroma: 8 + Int(data[data.startIndex + 18] & 7)
-        )
-    }
-}
+@testable import TextreamiOS
 
 @Suite("HEVC configuration")
 struct HEVCConfigurationTests {

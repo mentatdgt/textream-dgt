@@ -61,8 +61,14 @@ struct TripodRecordingTests {
     }
 
     @Test
-    func distinguishesMissingLogFormatFromUnverifiedExport() {
-        #expect(TripodRecording.logUnavailableReason(hasCompatibleFormat: false).contains("no Apple Log 2"))
-        #expect(TripodRecording.logUnavailableReason(hasCompatibleFormat: true).contains("10-bit"))
+    func defaultsToStandardAndRemembersTheChosenMode() throws {
+        let suite = "TripodRecordingModeTests.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        #expect(TripodRecording.preferredMode(from: defaults) == .standard)
+        TripodRecording.saveMode(.appleLog2, to: defaults)
+        #expect(TripodRecording.preferredMode(from: defaults) == .appleLog2)
+        defaults.set("unknown profile", forKey: TripodRecording.modeKey)
+        #expect(TripodRecording.preferredMode(from: defaults) == .standard)
     }
 }

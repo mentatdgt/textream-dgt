@@ -575,16 +575,22 @@ struct PromptSessionView: View {
 
         return HStack(spacing: 12) {
             Menu {
-                Label("Standard SDR", systemImage: "checkmark")
-                Button("Apple Log 2") {}
-                    .disabled(true)
+                ForEach(TripodRecording.Mode.allCases, id: \.self) { mode in
+                    Button {
+                        Task { await capture.setRecordingMode(mode) }
+                    } label: {
+                        if capture.recordingMode == mode { Label(mode.rawValue, systemImage: "checkmark") }
+                        else { Text(mode.rawValue) }
+                    }
+                    .disabled(mode == .appleLog2 && capture.appleLog2UnavailableReason != nil)
+                }
                 if let explanation = capture.appleLog2UnavailableReason {
                     Text(explanation)
                 }
             } label: {
-                Label("Standard SDR", systemImage: "chevron.up.chevron.down")
+                Label(capture.recordingMode.rawValue, systemImage: "chevron.up.chevron.down")
             }
-            .accessibilityLabel("Recording mode, Standard SDR")
+            .accessibilityLabel("Recording mode, \(capture.recordingMode.rawValue)")
             .accessibilityHint(capture.appleLog2UnavailableReason ?? "")
 
             if let range = capture.isoRange, range.lowerBound < range.upperBound {

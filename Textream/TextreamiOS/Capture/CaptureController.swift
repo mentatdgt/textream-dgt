@@ -82,7 +82,7 @@ enum CaptureIssue: LocalizedError {
 
 @Observable
 @MainActor
-final class CaptureController: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate,
+final class CaptureController: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate, AVCaptureVideoDataOutputSampleBufferDelegate,
     AVCaptureFileOutputRecordingDelegate, @unchecked Sendable
 {
     private(set) var isSessionRunning = false
@@ -109,6 +109,7 @@ final class CaptureController: NSObject, AVCaptureAudioDataOutputSampleBufferDel
     private(set) var isAudioAnalysisEnabled = false
     private(set) var tripodConfigurationIssue: String?
     private(set) var appleLog2UnavailableReason: String?
+    private(set) var recordingMode = TripodRecording.preferredMode()
     private(set) var isoRange: ClosedRange<Float>?
     private(set) var iso = TripodRecording.defaultISO
     private(set) var microphoneWarning: String?
@@ -141,7 +142,10 @@ final class CaptureController: NSObject, AVCaptureAudioDataOutputSampleBufferDel
         qos: .userInitiated
     )
     @ObservationIgnored nonisolated(unsafe) private let movieOutput = AVCaptureMovieFileOutput()
+    @ObservationIgnored nonisolated(unsafe) private let logVideoOutput = AVCaptureVideoDataOutput()
     @ObservationIgnored nonisolated(unsafe) private let audioDataOutput = AVCaptureAudioDataOutput()
+    @ObservationIgnored nonisolated(unsafe) private var configuredRecordingMode: TripodRecording.Mode = .standard
+    @ObservationIgnored nonisolated(unsafe) private var logRecorder: AppleLog2Recorder?
     @ObservationIgnored nonisolated(unsafe) private var videoInput: AVCaptureDeviceInput?
     @ObservationIgnored nonisolated(unsafe) private var audioInput: AVCaptureDeviceInput?
     @ObservationIgnored nonisolated(unsafe) private var captureRotationAngle: CGFloat?
@@ -291,6 +295,7 @@ final class CaptureController: NSObject, AVCaptureAudioDataOutputSampleBufferDel
                 self.videoInput = newInput
                 self.captureRotationAngle = nil
                 let issue = self.configureTripodCamera(device)
+                    ?? self.configureLogVideoOutput()
                 self.session.commitConfiguration()
                 self.applyMovieConnectionSettings()
                 let movieIssue = issue ?? self.tripodMovieOutputIssue
@@ -309,6 +314,23 @@ final class CaptureController: NSObject, AVCaptureAudioDataOutputSampleBufferDel
                 Task { @MainActor [weak self] in self?.isSwitchingCamera = false }
             }
         }
+    }
+
+    func setRecordingMode(_ mode: TripodRecording.Mode) async {
+        guard usesTripodRecording, recordingState == .idle, !isSwitchingCamera,
+              isCameraAvailable, mode != recordingMode,
+              mode != .appleLog2 || appleLog2UnavailableReason == nil else { return }
+        isSwitchingCamera = true
+        recordingMode = mode
+        TripodRecording.saveMode(mode)
+        errorMessage = nil
+        configurationGeneration &+= 1
+        let generation = configurationGeneration
+        _ = await configureAndStart(
+            cameraEnabled: true, audioEnabled: AVCaptureDevice.authorizationStatus(for: .audio) == .authorized,
+            audioAnalysisEnabled: isAudioAnalysisEnabled, generation: generation
+        )
+        isSwitchingCamera = false
     }
 
     func setCaptureRotationAngle(_ angle: CGFloat) {
@@ -374,9 +396,7 @@ final class CaptureController: NSObject, AVCaptureAudioDataOutputSampleBufferDel
         }
 
         sessionQueue.async { [weak self, url] in
-            guard let self,
-                  self.session.isRunning,
-                  self.movieOutput.connection(with: .video) != nil else {
+            guard let self, self.session.isRunning else {
                 Task { @MainActor [weak self, url] in
                     self?.failRecordingStart(
                         for: url,
@@ -386,6 +406,16 @@ final class CaptureController: NSObject, AVCaptureAudioDataOutputSampleBufferDel
                 return
             }
             do {
+                if self.configuredRecordingMode == .appleLog2 {
+                    let appliedISO = try self.verifyTripodTake(colorSpace: .appleLog2)
+                    try self.startAppleLog2Recording(to: url)
+                    Task { @MainActor [weak self] in
+                        guard let self, self.recordingAttemptURL == url else { return }
+                        self.iso = appliedISO
+                    }
+                    return
+                }
+                guard self.movieOutput.connection(with: .video) != nil else { throw CaptureIssue.recordingUnavailable }
                 if let appliedISO = try self.configureTripodMovie() {
                     Task { @MainActor [weak self] in
                         guard let self, self.recordingAttemptURL == url else { return }
@@ -424,12 +454,20 @@ final class CaptureController: NSObject, AVCaptureAudioDataOutputSampleBufferDel
         stopRequested = true
         beginBackgroundTaskIfNeeded()
         recordingState = .stopping
-        sessionQueue.async { [weak self] in
-            guard let self, self.movieOutput.isRecording else { return }
-            self.movieOutput.stopRecording()
-        }
-        if wasStarting, let attemptURL {
+        stopActiveRecordingOutput()
+        if wasStarting, recordingMode == .standard, let attemptURL {
             scheduleStartingStopFailsafe(for: attemptURL)
+        }
+    }
+
+    private func stopActiveRecordingOutput() {
+        sessionQueue.async { [weak self] in
+            guard let self else { return }
+            if self.configuredRecordingMode == .appleLog2 {
+                self.sampleQueue.async { [weak self] in self?.logRecorder?.stop() }
+            } else if self.movieOutput.isRecording {
+                self.movieOutput.stopRecording()
+            }
         }
     }
 
@@ -457,7 +495,12 @@ final class CaptureController: NSObject, AVCaptureAudioDataOutputSampleBufferDel
         didOutput sampleBuffer: CMSampleBuffer,
         from connection: AVCaptureConnection
     ) {
+        if output === logVideoOutput {
+            logRecorder?.receiveVideo(sampleBuffer)
+            return
+        }
         guard output === audioDataOutput else { return }
+        logRecorder?.receiveAudio(sampleBuffer)
         speechFollower?.consumeAudioSampleBuffer(sampleBuffer)
 
         let level = AudioSampleLevelMeter.normalizedRMS(from: sampleBuffer) ?? {
@@ -477,27 +520,72 @@ final class CaptureController: NSObject, AVCaptureAudioDataOutputSampleBufferDel
         didStartRecordingTo fileURL: URL,
         from connections: [AVCaptureConnection]
     ) {
-        Task { @MainActor [weak self] in
+        Task { @MainActor [weak self] in self?.recordingDidStart(at: fileURL) }
+    }
+
+    private func recordingDidStart(at url: URL) {
+        guard recordingAttemptURL == url else { return }
+        recordingStartedAt = Date()
+        startElapsedTimer()
+        if stopRequested || recordingState != .starting {
+            beginBackgroundTaskIfNeeded()
+            recordingState = .stopping
+            stopActiveRecordingOutput()
+        } else {
+            recordingState = .recording
+        }
+    }
+
+    nonisolated private func startAppleLog2Recording(to url: URL) throws {
+        guard let captureRotationAngle, logVideoOutput.connection(with: .video) != nil,
+              audioDataOutput.connection(with: .audio) != nil else {
+            throw CaptureIssue.recordingSetupFailed("The Apple Log 2 video or microphone connection is unavailable.")
+        }
+        sampleQueue.async { [weak self] in
             guard let self else { return }
-            guard self.recordingAttemptURL?.standardizedFileURL == fileURL.standardizedFileURL else {
-                self.sessionQueue.async { [weak self] in
-                    guard let self, self.movieOutput.isRecording else { return }
-                    self.movieOutput.stopRecording()
+            do {
+                guard let audioSettings = self.audioDataOutput.recommendedAudioSettingsForAssetWriter(writingTo: .mov) else {
+                    throw CaptureIssue.recordingSetupFailed("Could not configure audio for the active microphone.")
                 }
-                return
+                self.logRecorder = try AppleLog2Recorder(
+                    destination: url, angle: captureRotationAngle, audioSettings: audioSettings, queue: self.sampleQueue,
+                    didStart: { [weak self] in
+                        Task { @MainActor [weak self] in self?.recordingDidStart(at: url) }
+                    },
+                    didFinish: { [weak self] result in
+                        if self?.logRecorder?.destination == url { self?.logRecorder = nil }
+                        Task { @MainActor [weak self] in
+                            if let self {
+                                await self.finishAppleLog2Recording(at: url, result: result)
+                            } else if case .success(let temporaryURL) = result {
+                                try? FileManager.default.removeItem(at: temporaryURL)
+                            }
+                        }
+                    }
+                )
+            } catch {
+                let message = error.localizedDescription
+                Task { @MainActor [weak self] in self?.failRecordingStart(for: url, message: message) }
             }
-            self.recordingStartedAt = Date()
-            self.startElapsedTimer()
-            if self.stopRequested || self.recordingState != .starting {
-                self.beginBackgroundTaskIfNeeded()
-                self.recordingState = .stopping
-                self.sessionQueue.async { [weak self] in
-                    guard let self, self.movieOutput.isRecording else { return }
-                    self.movieOutput.stopRecording()
+        }
+    }
+
+    private func finishAppleLog2Recording(at url: URL, result: Result<URL, Error>) async {
+        switch result {
+        case .success(let temporaryURL):
+            defer { try? FileManager.default.removeItem(at: temporaryURL) }
+            guard recordingAttemptURL == url else { return }
+            do {
+                let fps = try await AppleLog2Recorder.validateAndQueue(temporaryURL: temporaryURL, destination: url)
+                if abs(fps - Float(TripodRecording.framesPerSecond)) > 0.05 {
+                    errorMessage = String(format: "Apple Log 2 saved, but the video averaged %.2f fps.", fps)
                 }
-            } else {
-                self.recordingState = .recording
+                await completeRecording(at: url, failure: nil)
+            } catch {
+                await completeRecording(at: url, failure: error.localizedDescription)
             }
+        case .failure(let error):
+            await completeRecording(at: url, failure: error.localizedDescription)
         }
     }
 
@@ -509,33 +597,34 @@ final class CaptureController: NSObject, AVCaptureAudioDataOutputSampleBufferDel
     ) {
         let recordingSucceeded = error == nil
             || (error as NSError?)?.userInfo[AVErrorRecordingSuccessfullyFinishedKey] as? Bool == true
-        let errorDescription = error?.localizedDescription
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            guard self.recordingAttemptURL?.standardizedFileURL == outputFileURL.standardizedFileURL else {
-                try? FileManager.default.removeItem(at: outputFileURL)
-                return
-            }
-            self.recordingAttemptURL = nil
-            self.restoreTripodWhiteBalance()
-            if self.usesTripodRecording, self.session.isRunning, self.isAudioAvailable {
-                MicrophoneSelection.apply(MicrophoneSelection.load())
-                MicrophoneSelection.prefer48KHz()
-                self.updateActiveMicrophone()
-            }
-            self.stopElapsedTimer()
-            self.stopRequested = false
-            if !recordingSucceeded, let errorDescription {
-                self.recordingState = .idle
-                self.errorMessage = CaptureIssue.saveFailed(errorDescription).localizedDescription
-                try? FileManager.default.removeItem(at: outputFileURL)
-                self.endBackgroundTask()
-                return
-            }
-            self.recordingState = .saving
-            self.beginBackgroundTaskIfNeeded()
-            await self.persistRecording(at: outputFileURL)
+        let failure = recordingSucceeded ? nil : error?.localizedDescription
+        Task { @MainActor [weak self] in await self?.completeRecording(at: outputFileURL, failure: failure) }
+    }
+
+    private func completeRecording(at url: URL, failure: String?) async {
+        guard recordingAttemptURL?.standardizedFileURL == url.standardizedFileURL else {
+            try? FileManager.default.removeItem(at: url)
+            return
         }
+        recordingAttemptURL = nil
+        restoreTripodWhiteBalance()
+        if usesTripodRecording, session.isRunning, isAudioAvailable {
+            MicrophoneSelection.apply(MicrophoneSelection.load())
+            MicrophoneSelection.prefer48KHz()
+            updateActiveMicrophone()
+        }
+        stopElapsedTimer()
+        stopRequested = false
+        if let failure {
+            recordingState = .idle
+            errorMessage = CaptureIssue.saveFailed(failure).localizedDescription
+            try? FileManager.default.removeItem(at: url)
+            endBackgroundTask()
+            return
+        }
+        recordingState = .saving
+        beginBackgroundTaskIfNeeded()
+        await persistRecording(at: url)
     }
 
     private func failRecordingStart(for url: URL, message: String?) {
@@ -587,6 +676,7 @@ final class CaptureController: NSObject, AVCaptureAudioDataOutputSampleBufferDel
         }
 
         let requestedPosition = cameraPosition
+        let mode: TripodRecording.Mode = usesTripodRecording ? recordingMode : .standard
         let result: Result<(AVCaptureDevice?, Bool, String?), Error> = await withCheckedContinuation { continuation in
             sessionQueue.async { [weak self] in
                 guard let self else {
@@ -598,7 +688,8 @@ final class CaptureController: NSObject, AVCaptureAudioDataOutputSampleBufferDel
                         cameraEnabled: cameraEnabled,
                         audioEnabled: audioEnabled,
                         audioAnalysisEnabled: audioAnalysisEnabled,
-                        cameraPosition: requestedPosition
+                        cameraPosition: requestedPosition,
+                        mode: mode
                     )
                     if !self.session.isRunning, cameraEnabled || audioEnabled {
                         self.session.startRunning()
@@ -609,10 +700,12 @@ final class CaptureController: NSObject, AVCaptureAudioDataOutputSampleBufferDel
                         MicrophoneSelection.apply(MicrophoneSelection.load())
                         if self.usesTripodRecording { MicrophoneSelection.prefer48KHz() }
                     }
-                    let hasMovieAudio = !cameraEnabled || self.movieOutput.connection(with: .audio) != nil
+                    let hasRecordingAudio = !cameraEnabled || (mode == .appleLog2
+                        ? self.audioDataOutput.connection(with: .audio) != nil
+                        : self.movieOutput.connection(with: .audio) != nil)
                     continuation.resume(
                         returning: .success((
-                            device, audioEnabled && self.audioInput != nil && hasMovieAudio,
+                            device, audioEnabled && self.audioInput != nil && hasRecordingAudio,
                             issue ?? self.tripodMovieOutputIssue
                         ))
                     )
@@ -676,7 +769,8 @@ final class CaptureController: NSObject, AVCaptureAudioDataOutputSampleBufferDel
         cameraEnabled: Bool,
         audioEnabled: Bool,
         audioAnalysisEnabled: Bool,
-        cameraPosition: AVCaptureDevice.Position
+        cameraPosition: AVCaptureDevice.Position,
+        mode: TripodRecording.Mode
     ) throws -> (AVCaptureDevice?, String?) {
         if session.isRunning { session.stopRunning() }
         session.beginConfiguration()
@@ -684,11 +778,13 @@ final class CaptureController: NSObject, AVCaptureAudioDataOutputSampleBufferDel
 
         if session.canSetSessionPreset(.high) { session.sessionPreset = .high }
         audioDataOutput.setSampleBufferDelegate(nil, queue: nil)
+        logVideoOutput.setSampleBufferDelegate(nil, queue: nil)
+        let previousCameraID = videoInput?.device.uniqueID
         for input in session.inputs { session.removeInput(input) }
         for output in session.outputs { session.removeOutput(output) }
         videoInput = nil
         audioInput = nil
-        captureRotationAngle = nil
+        configuredRecordingMode = mode
         session.automaticallyConfiguresCaptureDeviceForWideColor = !usesTripodRecording
 
         var configuredVideoDevice: AVCaptureDevice?
@@ -719,7 +815,17 @@ final class CaptureController: NSObject, AVCaptureAudioDataOutputSampleBufferDel
             audioInput = input
         }
 
-        if configuredVideoDevice != nil {
+        if previousCameraID != configuredVideoDevice?.uniqueID { captureRotationAngle = nil }
+
+        if configuredVideoDevice != nil, mode == .appleLog2 {
+            if session.canAddOutput(logVideoOutput) {
+                session.addOutput(logVideoOutput)
+                tripodIssue = tripodIssue ?? configureLogVideoOutput()
+                logVideoOutput.setSampleBufferDelegate(self, queue: sampleQueue)
+            } else if tripodIssue == nil {
+                tripodIssue = "The Apple Log 2 video output could not be added."
+            }
+        } else if configuredVideoDevice != nil {
             guard session.canAddOutput(movieOutput) else {
                 throw CaptureIssue.configurationFailed("Movie output could not be added.")
             }
@@ -729,7 +835,7 @@ final class CaptureController: NSObject, AVCaptureAudioDataOutputSampleBufferDel
         if Self.shouldInstallAudioAnalysisOutput(
             audioEnabled: audioEnabled,
             audioAnalysisEnabled: audioAnalysisEnabled
-        ) {
+        ) || (audioEnabled && mode == .appleLog2) {
             guard session.canAddOutput(audioDataOutput) else {
                 throw CaptureIssue.configurationFailed("Audio monitoring output could not be added.")
             }
@@ -750,8 +856,10 @@ final class CaptureController: NSObject, AVCaptureAudioDataOutputSampleBufferDel
     // sessions retain the upstream preview and audio analysis behavior.
     nonisolated private func configureTripodCamera(_ device: AVCaptureDevice) -> String? {
         guard usesTripodRecording else { return nil }
-        guard let format = TripodRecording.format(for: .sRGB, on: device) else {
-            return "This camera has no Standard SDR movie format at 4K, 25 fps and 1/50 s."
+        let mode = configuredRecordingMode
+        if mode == .appleLog2, !AppleLog2Encoding.isAvailable { return "Apple Log 2 recording requires iOS 27 and an Xcode 27 build." }
+        guard let format = TripodRecording.format(forMode: mode, on: device) else {
+            return "This camera has no \(mode.rawValue) format at 4K, 25 fps and 1/50 s."
         }
         do {
             try device.lockForConfiguration()
@@ -779,8 +887,10 @@ final class CaptureController: NSObject, AVCaptureAudioDataOutputSampleBufferDel
     // session is running in case the camera changed preview settings on start.
     nonisolated private func applyTripodColorAndTiming(to device: AVCaptureDevice) throws {
         let format = device.activeFormat
-        guard format.supportedColorSpaces.contains(.sRGB) else {
-            throw CaptureIssue.recordingSetupFailed("The active camera format cannot record Standard SDR.")
+        let mode = configuredRecordingMode
+        let colorSpace: AVCaptureColorSpace = mode == .standard ? .sRGB : .appleLog2
+        guard format.supportedColorSpaces.contains(colorSpace) else {
+            throw CaptureIssue.recordingSetupFailed("The active camera format cannot record \(mode.rawValue).")
         }
         let fps = Double(TripodRecording.framesPerSecond)
         guard format.videoSupportedFrameRateRanges.contains(where: { $0.minFrameRate <= fps && fps <= $0.maxFrameRate }) else {
@@ -791,9 +901,11 @@ final class CaptureController: NSObject, AVCaptureAudioDataOutputSampleBufferDel
             throw CaptureIssue.recordingSetupFailed("Center Stage is limiting the frame rate. Turn it off in Control Center to record at 25 fps.")
         }
 
-        if device.activeColorSpace != .sRGB { device.activeColorSpace = .sRGB }
-        device.automaticallyAdjustsVideoHDREnabled = false
-        if format.isVideoHDRSupported, device.isVideoHDREnabled { device.isVideoHDREnabled = false }
+        if device.activeColorSpace != colorSpace { device.activeColorSpace = colorSpace }
+        if mode == .standard {
+            device.automaticallyAdjustsVideoHDREnabled = false
+            if format.isVideoHDRSupported, device.isVideoHDREnabled { device.isVideoHDREnabled = false }
+        }
         if device.isAutoVideoFrameRateEnabled { device.isAutoVideoFrameRateEnabled = false }
         if device.activeVideoMinFrameDuration != TripodRecording.frameDuration {
             device.activeVideoMinFrameDuration = TripodRecording.frameDuration
@@ -818,7 +930,7 @@ final class CaptureController: NSObject, AVCaptureAudioDataOutputSampleBufferDel
     }
 
     nonisolated private var tripodMovieOutputIssue: String? {
-        guard usesTripodRecording, videoInput != nil else { return nil }
+        guard usesTripodRecording, configuredRecordingMode == .standard, videoInput != nil else { return nil }
         guard let connection = movieOutput.connection(with: .video),
               movieOutput.availableVideoCodecTypes.contains(.hevc),
               movieOutput.supportedOutputSettingsKeys(for: connection).contains(AVVideoCodecKey) else {
@@ -827,11 +939,26 @@ final class CaptureController: NSObject, AVCaptureAudioDataOutputSampleBufferDel
         return nil
     }
 
+    nonisolated private func configureLogVideoOutput() -> String? {
+        guard configuredRecordingMode == .appleLog2 else { return nil }
+        do {
+            try AppleLog2Encoding.configure(logVideoOutput)
+            return nil
+        } catch {
+            return error.localizedDescription
+        }
+    }
+
     private func updateTripodControls(device: AVCaptureDevice?, issue: String?) {
         guard usesTripodRecording, let device else { return }
         tripodConfigurationIssue = issue
-        let hasLog2 = TripodRecording.format(for: .appleLog2, on: device) != nil
-        appleLog2UnavailableReason = TripodRecording.logUnavailableReason(hasCompatibleFormat: hasLog2)
+        if !AppleLog2Encoding.isAvailable {
+            appleLog2UnavailableReason = "Apple Log 2 recording requires iOS 27 and an Xcode 27 build."
+        } else if TripodRecording.format(forMode: .appleLog2, on: device) == nil {
+            appleLog2UnavailableReason = "This camera offers no Apple Log 2 format at 4K, 25 fps and 1/50 s."
+        } else {
+            appleLog2UnavailableReason = recordingMode == .appleLog2 ? issue : nil
+        }
         if issue == nil {
             let format = device.activeFormat
             let range = format.minISO...format.maxISO
@@ -917,7 +1044,7 @@ final class CaptureController: NSObject, AVCaptureAudioDataOutputSampleBufferDel
 
     nonisolated private func configureTripodMovie() throws -> Float? {
         guard usesTripodRecording else { return nil }
-        guard let connection = movieOutput.connection(with: .video), let device = videoInput?.device else {
+        guard let connection = movieOutput.connection(with: .video) else {
             throw CaptureIssue.recordingUnavailable
         }
         // The interface determines landscape. The coordinator's angle is
@@ -928,12 +1055,20 @@ final class CaptureController: NSObject, AVCaptureAudioDataOutputSampleBufferDel
             throw CaptureIssue.recordingSetupFailed("Camera orientation is unavailable. Try reopening the camera.")
         }
         if let issue = tripodMovieOutputIssue { throw CaptureIssue.recordingSetupFailed(issue) }
+        let appliedISO = try verifyTripodTake(colorSpace: .sRGB)
+        connection.videoRotationAngle = angle
+        movieOutput.setOutputSettings([AVVideoCodecKey: AVVideoCodecType.hevc], for: connection)
+        return appliedISO
+    }
+
+    nonisolated private func verifyTripodTake(colorSpace: AVCaptureColorSpace) throws -> Float {
+        guard let device = videoInput?.device else { throw CaptureIssue.recordingUnavailable }
         let dimensions = CMVideoFormatDescriptionGetDimensions(device.activeFormat.formatDescription)
         guard dimensions.width == 3840, dimensions.height == 2160 else {
             throw CaptureIssue.recordingSetupFailed("The camera switched to \(dimensions.width) × \(dimensions.height). Recording needs 4K.")
         }
-        guard device.activeColorSpace == .sRGB, !device.isVideoHDREnabled else {
-            throw CaptureIssue.recordingSetupFailed("The camera switched out of Standard SDR.")
+        guard device.activeColorSpace == colorSpace, colorSpace != .sRGB || !device.isVideoHDREnabled else {
+            throw CaptureIssue.recordingSetupFailed("The camera switched out of \(configuredRecordingMode.rawValue).")
         }
         let minDuration = device.activeVideoMinFrameDuration.seconds
         let maxDuration = device.activeVideoMaxFrameDuration.seconds
@@ -951,8 +1086,6 @@ final class CaptureController: NSObject, AVCaptureAudioDataOutputSampleBufferDel
         guard device.whiteBalanceMode == .locked else {
             throw CaptureIssue.recordingSetupFailed("The camera could not lock white balance.")
         }
-        connection.videoRotationAngle = angle
-        movieOutput.setOutputSettings([AVVideoCodecKey: AVVideoCodecType.hevc], for: connection)
         return appliedISO
     }
 
@@ -1252,7 +1385,11 @@ final class CaptureController: NSObject, AVCaptureAudioDataOutputSampleBufferDel
                 object: session,
                 queue: nil
             ) { [weak self] _ in
-                Task { @MainActor [weak self] in self?.isInterrupted = true }
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.isInterrupted = true
+                    if self.recordingMode == .appleLog2 { self.stopRecording() }
+                }
             }
         )
         notificationTokens.append(
@@ -1272,7 +1409,11 @@ final class CaptureController: NSObject, AVCaptureAudioDataOutputSampleBufferDel
             ) { [weak self] notification in
                 let message = (notification.userInfo?[AVCaptureSessionErrorKey] as? Error)?.localizedDescription
                     ?? "The capture session stopped unexpectedly."
-                Task { @MainActor [weak self] in self?.errorMessage = message }
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.errorMessage = message
+                    if self.recordingMode == .appleLog2 { self.stopRecording() }
+                }
             }
         )
     }

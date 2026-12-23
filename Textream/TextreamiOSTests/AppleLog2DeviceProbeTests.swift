@@ -77,12 +77,7 @@ nonisolated final class AppleLog2DeviceProbeTests: XCTestCase {
                     + "\(displayedSize.width)x\(displayedSize.height) displayed, codec \(codec), log tag \(logTag ?? "absent"), HEVC bit depth \(String(describing: bitDepth))"
             )
 
-            XCTAssertEqual(displayedSize.width, 3840, accuracy: 0.5)
-            XCTAssertEqual(displayedSize.height, 2160, accuracy: 0.5)
-            XCTAssertEqual(codec, kCMVideoCodecType_HEVC)
-            XCTAssertEqual(logTag, kCVImageBufferLogTransferFunction_AppleLog2 as String)
-            XCTAssertEqual(bitDepth, .init(luma: 10, chroma: 10),
-                           "If Core Media hides hvcC, verify the attached original with ffprobe.")
+            if let issue = AppleLog2Encoding.videoIssue(description, transform: transform) { XCTFail(issue) }
         }
         let evidence = XCTAttachment(string: report.joined(separator: "\n"))
         evidence.name = "Apple Log 2 evidence - \(name)"
@@ -101,11 +96,11 @@ nonisolated final class AppleLog2DeviceProbeTests: XCTestCase {
 
 @Test
 func log2ProbeTurnsNative4KRastersToLandscape() {
-    #expect(AppleLog2WriterProbe.landscapeAngle(width: 2160, height: 3840, suggestedAngle: 0) == 90)
-    #expect(AppleLog2WriterProbe.landscapeAngle(width: 2160, height: 3840, suggestedAngle: 270) == 270)
-    #expect(AppleLog2WriterProbe.landscapeAngle(width: 3840, height: 2160, suggestedAngle: 180) == 180)
-    #expect(AppleLog2WriterProbe.landscapeAngle(width: 3840, height: 2160, suggestedAngle: 90) == 180)
-    #expect(AppleLog2WriterProbe.landscapeAngle(width: 1920, height: 1080, suggestedAngle: 0) == nil)
+    #expect(AppleLog2Encoding.landscapeAngle(width: 2160, height: 3840, suggestedAngle: 0) == 90)
+    #expect(AppleLog2Encoding.landscapeAngle(width: 2160, height: 3840, suggestedAngle: 270) == 270)
+    #expect(AppleLog2Encoding.landscapeAngle(width: 3840, height: 2160, suggestedAngle: 180) == 180)
+    #expect(AppleLog2Encoding.landscapeAngle(width: 3840, height: 2160, suggestedAngle: 90) == 180)
+    #expect(AppleLog2Encoding.landscapeAngle(width: 1920, height: 1080, suggestedAngle: 0) == nil)
 }
 
 private nonisolated enum AppleLog2ProbeFiles {

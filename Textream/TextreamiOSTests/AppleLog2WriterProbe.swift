@@ -7,14 +7,6 @@ import VideoToolbox
 @testable import TextreamiOS
 
 nonisolated final class AppleLog2WriterProbe: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, @unchecked Sendable {
-    private static let tenBitPixelFormats: [OSType] = [
-        kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
-        kCVPixelFormatType_420YpCbCr10BiPlanarFullRange,
-        kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange,
-        kCVPixelFormatType_422YpCbCr10BiPlanarFullRange,
-    ]
-
-    private static let expectedLogTag = kCVImageBufferLogTransferFunction_AppleLog2 as String
     private static let targetFrameCount = Int(TripodRecording.framesPerSecond) * 2
     private let queue = DispatchQueue(label: "net.textream.personal.log2lab.capture")
     private let session = AVCaptureSession()
@@ -91,26 +83,7 @@ nonisolated final class AppleLog2WriterProbe: NSObject, AVCaptureVideoDataOutput
 
         guard session.canAddOutput(output) else { throw ProbeFailure("Could not add the video sample output.") }
         session.addOutput(output)
-        let available = output.availableVideoPixelFormatTypes
-        guard let selectedPixelFormat = Self.tenBitPixelFormats.first(where: available.contains) else {
-            throw ProbeFailure("The Apple Log 2 video output offers no supported 10-bit YCbCr buffer format.")
-        }
-        output.automaticallyConfiguresOutputBufferDimensions = false
-        output.deliversPreviewSizedOutputBuffers = false
-        output.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: selectedPixelFormat]
-        output.alwaysDiscardsLateVideoFrames = true
-
-        // Leave pixels in the native sensor orientation and rotate playback
-        // using the writer's track transform. The iPhone 17 front sensor is mounted sideways.
-        guard let connection = output.connection(with: .video), connection.isVideoRotationAngleSupported(0) else {
-            throw ProbeFailure("The video output cannot retain native sensor orientation.")
-        }
-        connection.videoRotationAngle = 0
-        if connection.isVideoMirroringSupported {
-            connection.automaticallyAdjustsVideoMirroring = false
-            connection.isVideoMirrored = false
-        }
-        if connection.isVideoStabilizationSupported { connection.preferredVideoStabilizationMode = .off }
+        try AppleLog2Encoding.configure(output)
     }
 
     private func applyLiveSettings(to camera: AVCaptureDevice) throws {
@@ -147,17 +120,7 @@ nonisolated final class AppleLog2WriterProbe: NSObject, AVCaptureVideoDataOutput
     ) {
         guard acceptingFrames, let writer, let device else { return }
         do {
-            guard let image = CMSampleBufferGetImageBuffer(sampleBuffer) else {
-                throw ProbeFailure("The camera delivered a sample without image pixels.")
-            }
-            let pixelFormat = CVPixelBufferGetPixelFormatType(image)
-            guard Self.tenBitPixelFormats.contains(pixelFormat) else {
-                throw ProbeFailure("The camera delivered an unexpected pixel format: \(Self.fourCC(pixelFormat)).")
-            }
-            let logTag = CVBufferCopyAttachment(image, kCVImageBufferLogTransferFunctionKey, nil) as? String
-            guard logTag == Self.expectedLogTag else {
-                throw ProbeFailure("The source buffer's Apple Log 2 tag is missing or different (\(logTag ?? "absent")).")
-            }
+            let pixelFormat = try AppleLog2Encoding.validateSource(sampleBuffer)
             let timestamp = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
             guard timestamp.isNumeric else { throw ProbeFailure("The camera sample has no valid timestamp.") }
 
@@ -221,53 +184,11 @@ nonisolated final class AppleLog2WriterProbe: NSObject, AVCaptureVideoDataOutput
     }
 
     private func prepareWriter(_ writer: AVAssetWriter, from firstSample: CMSampleBuffer) throws {
-        guard let format = CMSampleBufferGetFormatDescription(firstSample), let rotationCoordinator else {
-            throw ProbeFailure("The video source format or camera orientation is unavailable.")
-        }
-        let size = CMVideoFormatDescriptionGetDimensions(format)
-        guard let angle = Self.landscapeAngle(
-            width: size.width, height: size.height,
-            suggestedAngle: rotationCoordinator.videoRotationAngleForHorizonLevelCapture
-        ) else {
-            throw ProbeFailure("The source is \(size.width) × \(size.height); the probe needs native 4K frames.")
-        }
-
-        var compression: [String: Any] = [
-            AVVideoProfileLevelKey: kVTProfileLevel_HEVC_Main10_AutoLevel,
-            AVVideoAllowFrameReorderingKey: false,
-            kVTCompressionPropertyKey_ExpectedFrameRate as String: TripodRecording.framesPerSecond,
-        ]
-        #if !TEXTREAM_IOS26_SDK
-        if #available(iOS 27, *) {
-            compression[kVTCompressionPropertyKey_LogTransferFunction as String] = kCVImageBufferLogTransferFunction_AppleLog2
-        }
-        #endif
-        let settings: [String: Any] = [
-            AVVideoCodecKey: AVVideoCodecType.hevc.rawValue,
-            AVVideoWidthKey: Int(size.width),
-            AVVideoHeightKey: Int(size.height),
-            AVVideoCompressionPropertiesKey: compression,
-        ]
-        guard writer.canApply(outputSettings: settings, forMediaType: .video) else {
-            throw ProbeFailure("AVAssetWriter rejected the 4K HEVC Main 10 settings.")
-        }
-        let input = AVAssetWriterInput(mediaType: .video, outputSettings: settings, sourceFormatHint: format)
-        input.expectsMediaDataInRealTime = true
-        input.transform = CGAffineTransform(rotationAngle: angle * .pi / 180)
-        guard writer.canAdd(input) else { throw ProbeFailure("AVAssetWriter could not add the HEVC input.") }
-        writer.add(input)
+        guard let rotationCoordinator else { throw ProbeFailure("The camera orientation is unavailable.") }
+        videoInput = try AppleLog2Encoding.videoInput(
+            for: writer, sample: firstSample, suggestedAngle: rotationCoordinator.videoRotationAngleForHorizonLevelCapture
+        )
         guard writer.startWriting() else { throw writer.error ?? ProbeFailure("HEVC encoding could not start.") }
-        videoInput = input
-    }
-
-    static func landscapeAngle(width: Int32, height: Int32, suggestedAngle: CGFloat) -> CGFloat? {
-        guard let angle = TripodRecording.snappedCaptureAngle(near: suggestedAngle),
-              (width == 3840 && height == 2160) || (width == 2160 && height == 3840) else { return nil }
-        let quarterTurn = angle == 90 || angle == 270
-        let portraitRaster = width < height
-        // The headless hardware probe always writes landscape. The front camera
-        // can supply portrait-shaped native pixels even when its reported angle is 0°.
-        return quarterTurn == portraitRaster ? angle : (angle + 90).truncatingRemainder(dividingBy: 360)
     }
 
     private func verifyRecordingSettings(on camera: AVCaptureDevice) throws {
