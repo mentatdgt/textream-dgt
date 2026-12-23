@@ -25,12 +25,14 @@ struct TripodRecordingTests {
     }
 
     @Test
-    func snapsCaptureToEitherLandscapeOrientation() {
-        #expect(TripodRecording.landscapeAngle(near: 358) == 0)
-        #expect(TripodRecording.landscapeAngle(near: 183) == 180)
-        #expect(TripodRecording.landscapeAngle(near: -180) == 180)
-        #expect(TripodRecording.landscapeAngle(near: 90) == nil)
-        #expect(TripodRecording.landscapeAngle(near: 270) == nil)
+    func snapsCaptureAnglesForBothFrontCameraSensorMounts() {
+        // Older front cameras use 0° and 180° in landscape. The iPhone 17
+        // front camera uses 90° and 270° for the same device orientations.
+        #expect(TripodRecording.snappedCaptureAngle(near: 358) == 0)
+        #expect(TripodRecording.snappedCaptureAngle(near: 183) == 180)
+        #expect(TripodRecording.snappedCaptureAngle(near: 92) == 90)
+        #expect(TripodRecording.snappedCaptureAngle(near: -91) == 270)
+        #expect(TripodRecording.snappedCaptureAngle(near: .nan) == nil)
     }
 
     @Test

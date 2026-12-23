@@ -19,13 +19,11 @@ nonisolated enum TripodRecording {
             && minExposureSeconds <= shutterSeconds && shutterSeconds <= maxExposureSeconds
     }
 
-    static func landscapeAngle(near angle: CGFloat) -> CGFloat? {
+    static func snappedCaptureAngle(near angle: CGFloat) -> CGFloat? {
         guard angle.isFinite else { return nil }
         let normalized = (angle.truncatingRemainder(dividingBy: 360) + 360)
             .truncatingRemainder(dividingBy: 360)
-        if normalized < 45 || normalized > 315 { return 0 }
-        if normalized > 135 && normalized < 225 { return 180 }
-        return nil
+        return ((normalized / 90).rounded() * 90).truncatingRemainder(dividingBy: 360)
     }
 
     static func clampISO(_ iso: Float, to range: ClosedRange<Float>) -> Float {

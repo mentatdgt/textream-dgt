@@ -346,7 +346,7 @@ final class CaptureController: NSObject, AVCaptureAudioDataOutputSampleBufferDel
         }
     }
 
-    func startRecording() async -> Bool {
+    func startRecording(isLandscape: Bool) async -> Bool {
         guard isCameraAvailable,
               isAudioAvailable,
               isSessionRunning,
@@ -357,6 +357,10 @@ final class CaptureController: NSObject, AVCaptureAudioDataOutputSampleBufferDel
               recordingState == .idle,
               failedRecordingURL == nil else {
             errorMessage = CaptureIssue.recordingUnavailable.localizedDescription
+            return false
+        }
+        guard !usesTripodRecording || isLandscape else {
+            errorMessage = "Turn your iPhone to landscape to record."
             return false
         }
         let url: URL
@@ -875,9 +879,12 @@ final class CaptureController: NSObject, AVCaptureAudioDataOutputSampleBufferDel
         guard let connection = movieOutput.connection(with: .video), let device = videoInput?.device else {
             throw CaptureIssue.recordingUnavailable
         }
-        guard let captureRotationAngle, let angle = TripodRecording.landscapeAngle(near: captureRotationAngle),
+        // The interface determines landscape. The coordinator's angle is
+        // relative to the sensor, which is mounted differently on the iPhone 17 front camera.
+        guard let captureRotationAngle,
+              let angle = TripodRecording.snappedCaptureAngle(near: captureRotationAngle),
               connection.isVideoRotationAngleSupported(angle) else {
-            throw CaptureIssue.recordingSetupFailed("Turn your iPhone to landscape to record.")
+            throw CaptureIssue.recordingSetupFailed("Camera orientation is unavailable. Try reopening the camera.")
         }
         if let issue = tripodMovieOutputIssue { throw CaptureIssue.recordingSetupFailed(issue) }
         let dimensions = CMVideoFormatDescriptionGetDimensions(device.activeFormat.formatDescription)
