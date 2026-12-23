@@ -332,14 +332,7 @@ final class CaptureController: NSObject, AVCaptureAudioDataOutputSampleBufferDel
             do {
                 try device.lockForConfiguration()
                 defer { device.unlockForConfiguration() }
-                let format = device.activeFormat
-                guard device.isExposureModeSupported(.custom),
-                      value >= format.minISO, value <= format.maxISO,
-                      format.minExposureDuration <= TripodRecording.shutter,
-                      format.maxExposureDuration >= TripodRecording.shutter else {
-                    throw CaptureIssue.recordingSetupFailed("The camera no longer supports the selected exposure.")
-                }
-                device.setExposureModeCustom(duration: TripodRecording.shutter, iso: value, completionHandler: nil)
+                try self.applyTripodExposure(to: device, iso: value)
             } catch {
                 Task { @MainActor [weak self] in self?.errorMessage = error.localizedDescription }
             }
@@ -377,10 +370,9 @@ final class CaptureController: NSObject, AVCaptureAudioDataOutputSampleBufferDel
         recordingState = .starting
 
         if usesTripodRecording {
-            guard await settleTripodWhiteBalance(for: url) else { return false }
+            guard await prepareTripodTake(for: url, iso: iso) else { return false }
         }
 
-        let expectedISO = iso
         sessionQueue.async { [weak self, url] in
             guard let self,
                   self.session.isRunning,
@@ -394,7 +386,12 @@ final class CaptureController: NSObject, AVCaptureAudioDataOutputSampleBufferDel
                 return
             }
             do {
-                try self.configureTripodMovie(expectedISO: expectedISO)
+                if let appliedISO = try self.configureTripodMovie() {
+                    Task { @MainActor [weak self] in
+                        guard let self, self.recordingAttemptURL == url else { return }
+                        self.iso = appliedISO
+                    }
+                }
                 self.applyMovieConnectionSettings()
                 self.movieOutput.startRecording(to: url, recordingDelegate: self)
             } catch {
@@ -760,12 +757,7 @@ final class CaptureController: NSObject, AVCaptureAudioDataOutputSampleBufferDel
             try device.lockForConfiguration()
             defer { device.unlockForConfiguration() }
             device.activeFormat = format
-            device.activeColorSpace = .sRGB
-            device.automaticallyAdjustsVideoHDREnabled = false
-            if format.isVideoHDRSupported { device.isVideoHDREnabled = false }
-            if device.isAutoVideoFrameRateEnabled { device.isAutoVideoFrameRateEnabled = false }
-            device.activeVideoMinFrameDuration = TripodRecording.frameDuration
-            device.activeVideoMaxFrameDuration = TripodRecording.frameDuration
+            try applyTripodColorAndTiming(to: device)
             if device.isFocusModeSupported(.continuousAutoFocus) {
                 device.focusMode = .continuousAutoFocus
             }
@@ -776,15 +768,53 @@ final class CaptureController: NSObject, AVCaptureAudioDataOutputSampleBufferDel
             }
             device.whiteBalanceMode = .continuousAutoWhiteBalance
             let range = format.minISO...format.maxISO
-            device.setExposureModeCustom(
-                duration: TripodRecording.shutter,
-                iso: TripodRecording.clampISO(TripodRecording.preferredISO(), to: range),
-                completionHandler: nil
-            )
+            try applyTripodExposure(to: device, iso: TripodRecording.clampISO(TripodRecording.preferredISO(), to: range))
             return nil
         } catch {
             return error.localizedDescription
         }
+    }
+
+    // Call while holding the device configuration lock. Reapply after the
+    // session is running in case the camera changed preview settings on start.
+    nonisolated private func applyTripodColorAndTiming(to device: AVCaptureDevice) throws {
+        let format = device.activeFormat
+        guard format.supportedColorSpaces.contains(.sRGB) else {
+            throw CaptureIssue.recordingSetupFailed("The active camera format cannot record Standard SDR.")
+        }
+        let fps = Double(TripodRecording.framesPerSecond)
+        guard format.videoSupportedFrameRateRanges.contains(where: { $0.minFrameRate <= fps && fps <= $0.maxFrameRate }) else {
+            throw CaptureIssue.recordingSetupFailed("The active camera format does not support 25 fps.")
+        }
+        if device.isCenterStageActive, let range = format.videoFrameRateRangeForCenterStage,
+           fps < range.minFrameRate || fps > range.maxFrameRate {
+            throw CaptureIssue.recordingSetupFailed("Center Stage is limiting the frame rate. Turn it off in Control Center to record at 25 fps.")
+        }
+
+        if device.activeColorSpace != .sRGB { device.activeColorSpace = .sRGB }
+        device.automaticallyAdjustsVideoHDREnabled = false
+        if format.isVideoHDRSupported, device.isVideoHDREnabled { device.isVideoHDREnabled = false }
+        if device.isAutoVideoFrameRateEnabled { device.isAutoVideoFrameRateEnabled = false }
+        if device.activeVideoMinFrameDuration != TripodRecording.frameDuration {
+            device.activeVideoMinFrameDuration = TripodRecording.frameDuration
+        }
+        if device.activeVideoMaxFrameDuration != TripodRecording.frameDuration {
+            device.activeVideoMaxFrameDuration = TripodRecording.frameDuration
+        }
+    }
+
+    nonisolated private func applyTripodExposure(to device: AVCaptureDevice, iso: Float) throws {
+        let format = device.activeFormat
+        guard device.isExposureModeSupported(.custom),
+              format.minExposureDuration <= TripodRecording.shutter,
+              format.maxExposureDuration >= TripodRecording.shutter else {
+            throw CaptureIssue.recordingSetupFailed("The active camera format does not support a fixed 1/50 s shutter.")
+        }
+        device.setExposureModeCustom(
+            duration: TripodRecording.shutter,
+            iso: TripodRecording.clampISO(iso, to: format.minISO...format.maxISO),
+            completionHandler: nil
+        )
     }
 
     nonisolated private var tripodMovieOutputIssue: String? {
@@ -813,13 +843,15 @@ final class CaptureController: NSObject, AVCaptureAudioDataOutputSampleBufferDel
         }
     }
 
-    private func settleTripodWhiteBalance(for url: URL) async -> Bool {
+    private func prepareTripodTake(for url: URL, iso: Float) async -> Bool {
         let deadline = ContinuousClock.now + .seconds(3)
+        var needsSettings = true
         // Require a short stable period before locking the gains. It also
         // gives the ISP time to apply a just-changed ISO before the first frame.
         var stableSince: ContinuousClock.Instant?
         while recordingState == .starting, !Task.isCancelled, ContinuousClock.now < deadline {
             let shouldLock = stableSince.map { ContinuousClock.now - $0 >= .milliseconds(200) } ?? false
+            let shouldApplySettings = needsSettings
             let status: Result<Bool, Error> = await withCheckedContinuation { continuation in
                 sessionQueue.async { [weak self] in
                     guard let self, self.session.isRunning, let device = self.videoInput?.device else {
@@ -827,6 +859,14 @@ final class CaptureController: NSObject, AVCaptureAudioDataOutputSampleBufferDel
                         return
                     }
                     do {
+                        if shouldApplySettings {
+                            try device.lockForConfiguration()
+                            defer { device.unlockForConfiguration() }
+                            try self.applyTripodColorAndTiming(to: device)
+                            try self.applyTripodExposure(to: device, iso: iso)
+                            continuation.resume(returning: .success(false))
+                            return
+                        }
                         let settled = !device.isAdjustingWhiteBalance
                         if settled, shouldLock {
                             try device.lockForConfiguration()
@@ -840,6 +880,7 @@ final class CaptureController: NSObject, AVCaptureAudioDataOutputSampleBufferDel
                 }
             }
             guard recordingState == .starting, !Task.isCancelled else { break }
+            needsSettings = false
             switch status {
             case .success(true):
                 if shouldLock { return true }
@@ -874,8 +915,8 @@ final class CaptureController: NSObject, AVCaptureAudioDataOutputSampleBufferDel
         }
     }
 
-    nonisolated private func configureTripodMovie(expectedISO: Float) throws {
-        guard usesTripodRecording else { return }
+    nonisolated private func configureTripodMovie() throws -> Float? {
+        guard usesTripodRecording else { return nil }
         guard let connection = movieOutput.connection(with: .video), let device = videoInput?.device else {
             throw CaptureIssue.recordingUnavailable
         }
@@ -888,18 +929,31 @@ final class CaptureController: NSObject, AVCaptureAudioDataOutputSampleBufferDel
         }
         if let issue = tripodMovieOutputIssue { throw CaptureIssue.recordingSetupFailed(issue) }
         let dimensions = CMVideoFormatDescriptionGetDimensions(device.activeFormat.formatDescription)
-        guard device.activeColorSpace == .sRGB, dimensions.width == 3840, dimensions.height == 2160,
-              device.activeVideoMinFrameDuration == TripodRecording.frameDuration,
-              device.activeVideoMaxFrameDuration == TripodRecording.frameDuration,
-              device.exposureMode == .custom,
-              abs(device.iso - expectedISO) <= max(1, expectedISO * 0.05),
-              abs(device.exposureDuration.seconds - TripodRecording.shutter.seconds) < 0.0001,
-              !device.isVideoHDREnabled,
-              device.whiteBalanceMode == .locked else {
-            throw CaptureIssue.recordingSetupFailed("The camera could not maintain the Standard SDR recording settings.")
+        guard dimensions.width == 3840, dimensions.height == 2160 else {
+            throw CaptureIssue.recordingSetupFailed("The camera switched to \(dimensions.width) × \(dimensions.height). Recording needs 4K.")
+        }
+        guard device.activeColorSpace == .sRGB, !device.isVideoHDREnabled else {
+            throw CaptureIssue.recordingSetupFailed("The camera switched out of Standard SDR.")
+        }
+        let minDuration = device.activeVideoMinFrameDuration.seconds
+        let maxDuration = device.activeVideoMaxFrameDuration.seconds
+        guard TripodRecording.matchesFrameDuration(minDuration), TripodRecording.matchesFrameDuration(maxDuration) else {
+            let rates = String(format: "%.2f–%.2f fps", 1 / maxDuration, 1 / minDuration)
+            throw CaptureIssue.recordingSetupFailed("The camera reports \(rates). Recording needs a fixed 25 fps.")
+        }
+        let shutterSeconds = device.exposureDuration.seconds
+        let appliedISO = device.iso
+        guard device.exposureMode == .custom, TripodRecording.matchesShutter(shutterSeconds),
+              appliedISO.isFinite, appliedISO > 0 else {
+            let shutter = String(format: "%.2f ms", shutterSeconds * 1000)
+            throw CaptureIssue.recordingSetupFailed("The camera reports a \(shutter) shutter. Recording needs a fixed 1/50 s.")
+        }
+        guard device.whiteBalanceMode == .locked else {
+            throw CaptureIssue.recordingSetupFailed("The camera could not lock white balance.")
         }
         connection.videoRotationAngle = angle
         movieOutput.setOutputSettings([AVVideoCodecKey: AVVideoCodecType.hevc], for: connection)
+        return appliedISO
     }
 
     nonisolated static func shouldInstallAudioAnalysisOutput(
