@@ -32,6 +32,8 @@ open -a Xcode "$HOME/textream-log2-lab/Textream/Textream.xcodeproj"
 
 The lab uses `AVCaptureVideoDataOutput` to receive native-resolution 10-bit YCbCr buffers. It checks the Apple Log 2 attachment on each frame and sends the original samples to `AVAssetWriter` with HEVC Main 10. The saved file is checked for landscape 4K, 25 fps, the Apple Log 2 identifier, and 10 bits for both luma and chroma. Audio, speech-following, and Photos integration remain to be exercised on this recording path after the video test passes.
 
+The first writer run on the iPhone 17 Pro Max wrote a rear-camera clip that passed the Log 2, 10-bit HEVC and landscape checks, with 21.57 fps reported. The front camera supplied native portrait-shaped 4K Log 2 frames, and the initial orientation check rejected them. The updated probe rotates those frames through the file's track transform and starts its 50-frame measurement after setting up the encoder. The timing check keeps the camera's original timestamps and reports capture drops and encoder backpressure if the clip misses 25 fps.
+
 ## Read the result
 
 - A missing matching format means the selected camera does not expose a 3840 × 2160 Apple Log 2 video-data format with 25 fps and 1/50 s in its declared ranges. The front and rear results are independent.

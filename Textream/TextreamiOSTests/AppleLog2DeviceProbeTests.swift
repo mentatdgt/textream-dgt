@@ -52,11 +52,13 @@ nonisolated final class AppleLog2DeviceProbeTests: XCTestCase {
         let track = try XCTUnwrap(tracks.first)
         let descriptions = try await track.load(.formatDescriptions)
         let frameRate = try await track.load(.nominalFrameRate)
+        let duration = try await track.load(.timeRange).duration.seconds
         let transform = try await track.load(.preferredTransform)
-        XCTAssertEqual(frameRate, Float(TripodRecording.framesPerSecond), accuracy: 0.05)
+        XCTAssertEqual(frameRate, Float(TripodRecording.framesPerSecond), accuracy: 0.05, source)
+        XCTAssertEqual(duration, 2, accuracy: 0.02, source)
         XCTAssertFalse(descriptions.isEmpty, "The movie has no video format descriptions.")
 
-        var report = [source, "Movie nominal frame rate: \(frameRate)"]
+        var report = [source, "Movie nominal frame rate: \(frameRate), video duration: \(duration) s"]
         for description in descriptions {
             let size = CMVideoFormatDescriptionGetDimensions(description)
             let displayedSize = CGRect(x: 0, y: 0, width: CGFloat(size.width), height: CGFloat(size.height))
@@ -95,6 +97,15 @@ nonisolated final class AppleLog2DeviceProbeTests: XCTestCase {
         false
         #endif
     }
+}
+
+@Test
+func log2ProbeTurnsNative4KRastersToLandscape() {
+    #expect(AppleLog2WriterProbe.landscapeAngle(width: 2160, height: 3840, suggestedAngle: 0) == 90)
+    #expect(AppleLog2WriterProbe.landscapeAngle(width: 2160, height: 3840, suggestedAngle: 270) == 270)
+    #expect(AppleLog2WriterProbe.landscapeAngle(width: 3840, height: 2160, suggestedAngle: 180) == 180)
+    #expect(AppleLog2WriterProbe.landscapeAngle(width: 3840, height: 2160, suggestedAngle: 90) == 180)
+    #expect(AppleLog2WriterProbe.landscapeAngle(width: 1920, height: 1080, suggestedAngle: 0) == nil)
 }
 
 private nonisolated enum AppleLog2ProbeFiles {
