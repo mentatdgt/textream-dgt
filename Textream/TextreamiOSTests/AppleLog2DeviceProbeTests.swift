@@ -3,6 +3,7 @@ import CoreGraphics
 import CoreMedia
 import CoreVideo
 import Foundation
+import Testing
 import VideoToolbox
 import XCTest
 @testable import TextreamiOS
@@ -25,11 +26,22 @@ nonisolated final class AppleLog2DeviceProbeTests: XCTestCase {
         let granted = await AVCaptureDevice.requestAccess(for: .video)
         try XCTSkipUnless(granted, "Allow Textream Personal to access the camera and rerun.")
 
-        let url = FileManager.default.temporaryDirectory
-            .appendingPathComponent("textream-log2-\(name)-\(UUID()).mov")
-        defer { try? FileManager.default.removeItem(at: url) }
+        let directory = try AppleLog2ProbeFiles.makeDirectory()
+        defer { AppleLog2ProbeFiles.cleanUp(directory) }
+        let url = directory.appendingPathComponent("textream-log2-\(name).mov")
 
-        let source = try await AppleLog2MovieProbe().record(position: position, to: url)
+        let source: AppleLog2MovieProbe.Source
+        do {
+            source = try await AppleLog2MovieProbe().record(position: position, to: url)
+        } catch {
+            let cause = error as NSError
+            XCTFail("Could not record on the \(name) camera. \(cause.localizedDescription) (\(cause.domain) \(cause.code))")
+            return
+        }
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            XCTFail("The \(name) camera reported a completed take but did not write a movie.")
+            return
+        }
         let attachment = XCTAttachment(data: try Data(contentsOf: url), uniformTypeIdentifier: "com.apple.quicktime-movie")
         attachment.name = "Textream Log 2 probe - \(name).mov"
         attachment.lifetime = .keepAlways
@@ -84,6 +96,32 @@ nonisolated final class AppleLog2DeviceProbeTests: XCTestCase {
         false
         #endif
     }
+}
+
+private nonisolated enum AppleLog2ProbeFiles {
+    static func makeDirectory() throws -> URL {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("textream-log2-\(UUID())", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        return directory
+    }
+
+    static func cleanUp(_ directory: URL) {
+        guard FileManager.default.fileExists(atPath: directory.path) else { return }
+        try? FileManager.default.removeItem(at: directory)
+    }
+}
+
+@Test
+func log2ProbeCanCleanUpBeforeAnyMovieIsWritten() throws {
+    let directory = try AppleLog2ProbeFiles.makeDirectory()
+    defer { AppleLog2ProbeFiles.cleanUp(directory) }
+    let movie = directory.appendingPathComponent("textream-log2-front.mov")
+
+    #expect(FileManager.default.fileExists(atPath: directory.path))
+    #expect(!FileManager.default.fileExists(atPath: movie.path))
+    AppleLog2ProbeFiles.cleanUp(directory)
+    #expect(!FileManager.default.fileExists(atPath: directory.path))
 }
 
 private nonisolated final class AppleLog2MovieProbe: NSObject, AVCaptureFileOutputRecordingDelegate, @unchecked Sendable {
@@ -157,9 +195,12 @@ private nonisolated final class AppleLog2MovieProbe: NSObject, AVCaptureFileOutp
         guard session.isRunning else { throw ProbeFailure("The camera session could not start.") }
         try applyLiveSettings(to: device)
 
-        guard let connection = output.connection(with: .video),
-              output.availableVideoCodecTypes.contains(.hevc) else {
-            throw ProbeFailure("Movie file output does not offer HEVC on this format.")
+        guard let connection = output.connection(with: .video), connection.isActive else {
+            throw ProbeFailure("The Apple Log 2 video connection is inactive.")
+        }
+        guard output.availableVideoCodecTypes.contains(.hevc) else {
+            let codecs = output.availableVideoCodecTypes.map(\.rawValue).joined(separator: ", ")
+            throw ProbeFailure("Movie file output does not offer HEVC with Apple Log 2. Available codecs: \(codecs.isEmpty ? "none" : codecs).")
         }
         let keys = output.supportedOutputSettingsKeys(for: connection)
         guard keys.contains(AVVideoCodecKey) else {
