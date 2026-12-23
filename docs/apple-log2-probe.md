@@ -1,6 +1,19 @@
 # Apple Log 2 on iPhone 17 Pro Max
 
-Apple lists Log 2 for the front and rear camera systems on the iPhone 17 Pro Max, and Final Cut Camera supports Log 2 in HEVC. Textream still has to establish which formats its own AVFoundation session can use at 3840 × 2160 and 25 fps, and what the movie output actually writes. The production mode remains disabled pending those results. [iPhone camera specifications](https://www.apple.com/iphone-17-pro/specs/) · [Final Cut Camera announcement](https://images.apple.com/newsroom/2025/09/apple-announces-final-cut-camera-2-0/)
+Apple lists Log 2 for the front and rear camera systems on the iPhone 17 Pro Max, and Final Cut Camera supports Log 2 in HEVC. The result below is specific to Textream's `AVCaptureMovieFileOutput` configuration. [iPhone camera specifications](https://www.apple.com/iphone-17-pro/specs/) · [Final Cut Camera announcement](https://images.apple.com/newsroom/2025/09/apple-announces-final-cut-camera-2-0/)
+
+## Physical iPhone result
+
+On December 23, 2026, the two probes built and ran on an **iPhone 17 Pro Max with iOS 27.3**. For the chosen 4K Apple Log 2 formats and requested 25 fps and 1/50 s, the video connection was active on both cameras. The movie output reported these codecs on each camera:
+
+| FourCC | Codec |
+| --- | --- |
+| `apch` | Apple ProRes 422 HQ |
+| `apcn` | Apple ProRes 422 |
+| `apcs` | Apple ProRes 422 LT |
+| `apco` | Apple ProRes 422 Proxy |
+
+With no HEVC codec advertised, both probes stopped before capture. No Log 2 clip was written, and the test did not establish the file's bit depth, colour metadata, or timing. The in-app Apple Log 2 option stays disabled for the HEVC MVP. A separate writer using native camera buffers is a candidate for testing 10-bit HEVC Log 2.
 
 ## Run on the phone
 
