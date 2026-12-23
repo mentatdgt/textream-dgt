@@ -2,7 +2,7 @@ name: Personal iOS build and tests
 
 on:
   push:
-    branches: [personal/iphone-recording, personal/apple-log2-probe]
+    branches: [personal/iphone-recording, personal/apple-log2-probe, personal/apple-log2-lab]
   workflow_dispatch:
 
 permissions:

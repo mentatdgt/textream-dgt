@@ -7,12 +7,13 @@ extension TripodRecording {
     nonisolated static func format(
         for colorSpace: AVCaptureColorSpace,
         on device: AVCaptureDevice,
+        outputClass: AnyClass = AVCaptureMovieFileOutput.self,
         matching isEligible: (AVCaptureDevice.Format) -> Bool = { _ in true }
     ) -> AVCaptureDevice.Format? {
         device.formats.filter { format in
             let dimensions = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
             return isEligible(format) && format.supportedColorSpaces.contains(colorSpace)
-                && !format.unsupportedCaptureOutputClasses.contains { $0 == AVCaptureMovieFileOutput.self }
+                && !format.unsupportedCaptureOutputClasses.contains { $0 == outputClass }
                 && supportsTiming(
                     width: dimensions.width,
                     height: dimensions.height,

@@ -15,18 +15,27 @@ On December 23, 2026, the two probes built and ran on an **iPhone 17 Pro Max wit
 
 With no HEVC codec advertised, both probes stopped before capture. No Log 2 clip was written, and the test did not establish the file's bit depth, colour metadata, or timing. The in-app Apple Log 2 option stays disabled for the HEVC MVP. A separate writer using native camera buffers is a candidate for testing 10-bit HEVC Log 2.
 
-## Run on the phone
+## Run the separate HEVC writer lab
 
-1. Open the `personal/apple-log2-probe` branch in Xcode 27.2 or later. Select your signing team in **Signing & Capabilities** for the **TextreamiOS** and **TextreamiOSTests** targets. If Textream Personal has already been installed and granted camera access, the probe can reuse that permission.
-2. Select the **Apple Log 2 Probe** scheme and your connected iPhone at the top of Xcode. Unlock the iPhone, hold it sideways, and press **⌘U**. This scheme runs the front and rear tests in sequence and opts in to the short captures. Allow camera access if prompted. The simulator and ordinary test runs skip the capture.
-3. In Xcode’s Report navigator, open the test result for each camera. Save the **Apple Log 2 evidence** text and the attached original `.mov` if the capture reached file inspection. A format, configuration, or recording failure may prevent an attachment. Clips are silent, around two seconds long and attached to the test result. They are never sent to Photos.
+**Textream Log 2 Lab** uses the separate bundle ID `net.textream.personal.mentatdgt.log2lab` so it can be installed alongside the verified Textream Personal app and use its own settings.
 
-Run on a physical iPhone even if the GitHub Actions build is green. The device probe is a video-only experiment using the same camera discovery order, format selection, fixed exposure and `AVCaptureMovieFileOutput` API as the app. It prefers a known 10-bit source format, requests HEVC Main 10 where the output accepts compression settings, and reads the written asset. A passing probe establishes this video-only configuration for the tested camera and OS. The full in-app session with microphone, live preview, speech and Photos still needs an original-file check before enabling the mode.
+On your Mac, open a separate checkout:
+
+```sh
+git clone --branch personal/apple-log2-lab https://github.com/mentatdgt/textream-dgt.git "$HOME/textream-log2-lab"
+open -a Xcode "$HOME/textream-log2-lab/Textream/Textream.xcodeproj"
+```
+
+1. Use Xcode 27.2 or later. If signing is required, choose your **Personal Team** in **Signing & Capabilities** for both **TextreamiOS** and **TextreamiOSTests** in the lab checkout.
+2. Select **Apple Log 2 Probe** and your connected iPhone at the top of Xcode. Unlock the iPhone, hold it sideways, and press **⌘U**. Allow the lab's camera access if prompted.
+3. In Xcode’s Report navigator (**⌘9**), open the latest test results. The front and rear tests run in sequence. Send the result or the **Apple Log 2 evidence** text. The silent two-second `.mov` attachments are optional and stay in the Xcode report.
+
+The lab uses `AVCaptureVideoDataOutput` to receive native-resolution 10-bit YCbCr buffers. It checks the Apple Log 2 attachment on each frame and sends the original samples to `AVAssetWriter` with HEVC Main 10. The saved file is checked for landscape 4K, 25 fps, the Apple Log 2 identifier, and 10 bits for both luma and chroma. Audio, speech-following, and Photos integration remain to be exercised on this recording path after the video test passes.
 
 ## Read the result
 
-- A missing matching format means this app's current camera selection exposes no 3840 × 2160 Apple Log 2 movie format with 25 fps and 1/50 s in its declared ranges. The front and rear results are independent.
-- A passing result requires a 10-bit active camera format, Log 2 and the fixed shutter on the device, and a written HEVC track that plays at 3840 × 2160 landscape at nominal 25 fps. The test accounts for the orientation tag on front-camera files. Its HEVC decoder configuration must report 10 bits for both luma and chroma. Core Media must report the exact Apple Log 2 log transfer identifier in each video sample description. Neither the camera setting nor the requested Main 10 encoder profile establishes the file result on its own. [Core Media Log Transfer Function](https://developer.apple.com/documentation/coremedia/kcmformatdescriptionextension_logtransferfunction) · [Apple Log 2 identifier](https://developer.apple.com/documentation/coremedia/kcmformatdescriptionlogtransferfunction_applelog2)
+- A missing matching format means the selected camera does not expose a 3840 × 2160 Apple Log 2 video-data format with 25 fps and 1/50 s in its declared ranges. The front and rear results are independent.
+- A passing result requires actual 10-bit camera buffers carrying the Log 2 attachment and a fixed shutter on the device, and a written HEVC track that plays at 3840 × 2160 landscape at nominal 25 fps. The test accounts for the orientation tag on front-camera files. Its HEVC decoder configuration must report 10 bits for both luma and chroma. Core Media must report the exact Apple Log 2 log transfer identifier in each video sample description. Neither the camera setting nor the requested Main 10 encoder profile establishes the file result on its own. [Core Media Log Transfer Function](https://developer.apple.com/documentation/coremedia/kcmformatdescriptionextension_logtransferfunction) · [Apple Log 2 identifier](https://developer.apple.com/documentation/coremedia/kcmformatdescriptionlogtransferfunction_applelog2)
 - If a file is attached, use `ffprobe` if available to verify the encoded stream independently. Expect `hevc`, landscape 4K after rotation, about 25 fps, and a decoded 10-bit pixel format such as `yuv420p10le`. Generic FFmpeg colour fields may not expose Apple’s Log Transfer Function identifier. Use the test’s Core Media report for that tag. An 8-bit result, a first-generation Apple Log tag or an absent tag leaves the path unverified.
 
 ```sh
@@ -39,4 +48,4 @@ ffprobe -v error -select_streams v:0 \
 
 If the camera exposes a usable format, compare against a short 4K/25 HEVC Log 2 reference from Final Cut Camera on the same lens, if that app offers the combination. Compare unmodified originals. Apple’s Log 2 definition uses Apple Gamut and the Log 2 curve. Its Core Video guidance keeps standard primaries and standard transfer-function attachments undefined or absent, uses the BT.2020 YCbCr matrix, and carries the Log 2 identifier separately. A generic BT.2020, PQ, or HLG tag would identify a different colour space. [AVFoundation Apple Log 2 colour space](https://developer.apple.com/documentation/avfoundation/avcapturecolorspace/applelog2) · [Core Video Log 2 attachment](https://developer.apple.com/documentation/corevideo/kcvimagebufferlogtransferfunction_applelog2)
 
-If movie output repeatedly loses the native bit depth or tag despite a supported source, the next candidate is a Log 2-specific path with `AVCaptureVideoDataOutput` and `AVAssetWriter`. Inspect the camera’s native 10-bit buffers and Log 2 attachment, then use the source format description as a writer hint and request HEVC Main 10. Verify that the writer preserves the tag and that timestamps stay in sync with audio. An eventual implementation can hand completed files to the existing Photos and recovery path. Confirm a short native file before doing that integration. [AVCaptureVideoDataOutput](https://developer.apple.com/documentation/avfoundation/avcapturevideodataoutput) · [AVAssetWriterInput](https://developer.apple.com/documentation/avfoundation/avassetwriterinput)
+The lab uses the native format description as the writer hint and requests the explicit Log 2 compression property with the iOS 27 SDK. A passing video-only probe is the point at which to integrate the writer with Textream’s existing microphone, timing, Photos, and recovery paths. [AVCaptureVideoDataOutput](https://developer.apple.com/documentation/avfoundation/avcapturevideodataoutput) · [AVAssetWriterInput](https://developer.apple.com/documentation/avfoundation/avassetwriterinput)
