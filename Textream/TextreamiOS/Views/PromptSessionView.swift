@@ -509,7 +509,7 @@ struct PromptSessionView: View {
                     .font(.subheadline.weight(.semibold))
                 }
 
-                if controller.captureController.isCameraAvailable {
+                if controller.captureController.isCameraAvailable || controller.captureController.recordingMode == .appleLog2 {
                     tripodSettings
                 }
                 if controller.captureController.isAudioAvailable {
@@ -577,7 +577,9 @@ struct PromptSessionView: View {
             Menu {
                 ForEach(TripodRecording.Mode.allCases, id: \.self) { mode in
                     Button {
-                        Task { await capture.setRecordingMode(mode) }
+                        Task {
+                            await capture.setRecordingMode(mode, audioAnalysisEnabled: controller.configuration.audioAnalysisEnabled)
+                        }
                     } label: {
                         if capture.recordingMode == mode { Label(mode.rawValue, systemImage: "checkmark") }
                         else { Text(mode.rawValue) }

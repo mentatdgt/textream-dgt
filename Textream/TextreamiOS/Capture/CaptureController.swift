@@ -316,9 +316,9 @@ final class CaptureController: NSObject, AVCaptureAudioDataOutputSampleBufferDel
         }
     }
 
-    func setRecordingMode(_ mode: TripodRecording.Mode) async {
+    func setRecordingMode(_ mode: TripodRecording.Mode, audioAnalysisEnabled: Bool) async {
         guard usesTripodRecording, recordingState == .idle, !isSwitchingCamera,
-              isCameraAvailable, mode != recordingMode,
+              AVCaptureDevice.authorizationStatus(for: .video) == .authorized, mode != recordingMode,
               mode != .appleLog2 || appleLog2UnavailableReason == nil else { return }
         isSwitchingCamera = true
         recordingMode = mode
@@ -326,10 +326,13 @@ final class CaptureController: NSObject, AVCaptureAudioDataOutputSampleBufferDel
         errorMessage = nil
         configurationGeneration &+= 1
         let generation = configurationGeneration
-        _ = await configureAndStart(
+        let captureReady = await configureAndStart(
             cameraEnabled: true, audioEnabled: AVCaptureDevice.authorizationStatus(for: .audio) == .authorized,
-            audioAnalysisEnabled: isAudioAnalysisEnabled, generation: generation
+            audioAnalysisEnabled: audioAnalysisEnabled, generation: generation
         )
+        if captureReady, !isPhotosAccessReady, tripodConfigurationIssue == nil {
+            _ = await preparePhotosAccessForRecording()
+        }
         isSwitchingCamera = false
     }
 
@@ -742,6 +745,10 @@ final class CaptureController: NSObject, AVCaptureAudioDataOutputSampleBufferDel
             isCameraAvailable = false
             isAudioAvailable = false
             isAudioAnalysisEnabled = false
+            isoRange = nil
+            if usesTripodRecording, mode == .appleLog2 {
+                appleLog2UnavailableReason = error.localizedDescription
+            }
             return false
         }
     }
