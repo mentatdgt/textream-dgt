@@ -25,6 +25,17 @@ struct TripodRecordingTests {
     }
 
     @Test
+    func allowsSmallTimingRoundingWithoutAllowingDifferentCameraSettings() {
+        #expect(TripodRecording.matchesFrameDuration(1.0 / 25.01))
+        #expect(!TripodRecording.matchesFrameDuration(1.0 / 24))
+        #expect(!TripodRecording.matchesFrameDuration(1.0 / 30))
+        #expect(!TripodRecording.matchesFrameDuration(.nan))
+        #expect(TripodRecording.matchesShutter(0.0198))
+        #expect(!TripodRecording.matchesShutter(1.0 / 60))
+        #expect(!TripodRecording.matchesShutter(.nan))
+    }
+
+    @Test
     func snapsCaptureAnglesForBothFrontCameraSensorMounts() {
         // Older front cameras use 0° and 180° in landscape. The iPhone 17
         // front camera uses 90° and 270° for the same device orientations.

@@ -19,6 +19,15 @@ nonisolated enum TripodRecording {
             && minExposureSeconds <= shutterSeconds && shutterSeconds <= maxExposureSeconds
     }
 
+    static func matchesFrameDuration(_ seconds: Double) -> Bool {
+        seconds > 0 && abs(1 / seconds - Double(framesPerSecond)) <= 0.05
+    }
+
+    static func matchesShutter(_ seconds: Double) -> Bool {
+        // The sensor may round exposure to its nearest line time.
+        abs(seconds - 1 / Double(shutterDenominator)) <= 0.00025
+    }
+
     static func snappedCaptureAngle(near angle: CGFloat) -> CGFloat? {
         guard angle.isFinite else { return nil }
         let normalized = (angle.truncatingRemainder(dividingBy: 360) + 360)
